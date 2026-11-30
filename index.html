@@ -3959,8 +3959,6 @@
 
   // full = rebuild friends and inputs too; otherwise just the numbers (so typing in a share keeps focus)
   function renderSplit(full = true) {
-    // Bill photos are for your own expenses; a shared group's bill doesn't take one (yet)
-    document.getElementById('billField').hidden = !!(split.on && split.cloud);
     showHoldingField();
     document.getElementById('splitOn').checked = split.on;
     document.getElementById('splitBox').hidden = !split.on;
@@ -4352,6 +4350,7 @@
           <button class="btn secondary" data-action="share">📤 Share</button>
           <button class="btn primary" data-action="group-add">+ Add expense</button>
         </div>
+        <button class="link-btn" data-action="to-cloud" style="margin-top:10px">☁️ Move to a shared group so friends can join</button>
       </div>
       <div class="card">
         <h2>Members</h2>
@@ -4560,6 +4559,7 @@
     if (act === 'new-group') return openGroupModal();
     if (act === 'edit-group') return openGroupModal(splitNav.group);
     if (act === 'group-add') return openAddForGroup(splitNav.group);
+    if (act === 'to-cloud') return shareLocalGroup(splitNav.group);
     if (act === 'share') return openShare();
     const s = ev.target.closest('[data-settle]');
     if (s) openSettle(null, s.dataset.settle);
@@ -5447,7 +5447,7 @@
           <div class="icon">${escapeHtml(e ? iconFor(e.category) : '🧾')}</div>
           <div class="info">
             <div class="title">${escapeHtml(b.title || 'Bill')}</div>
-            <div class="cat">${fmtDate(b.date)} · ${who}</div>
+            <div class="cat">${fmtDate(b.date)} · ${who}${b.photo ? ' · 🧾' : ''}</div>
           </div>${amt}
         </div>`;
     }
@@ -5520,6 +5520,143 @@
     else if (act === 'cloud-add') openAddForCloud(gid);
     else return false;
     return true;
+  }
+
+  // ---- Moving a group on this device into a shared group ----
+  // Everything comes along: members (as names, for friends to pick when they join), every bill with its
+  // shares, categories, dishes, order and photo, and every settle-up as a payment. Your share of each bill
+  // becomes the shared group's version of it, and the group on this device goes. Nothing on this device is
+  // removed unless all of it reached Firebase.
+  let movingGroup = false;
+
+  async function shareLocalGroup(id) {
+    const g = findGroup(id);
+    if (!g || movingGroup) return;
+    if (navigator.onLine === false) return showMessage('You need to be online to move a group to Firebase.');
+    const bills = expenses.filter(e => e.split && e.split.group === g.id);
+    const setts = settlements.filter(x => x.group === g.id);
+    const photos = bills.filter(e => e.bill).length;
+    if (!(await askConfirm(
+      `“${g.name}” becomes a shared group with ${g.members.length} member${g.members.length === 1 ? '' : 's'}, ${bills.length} bill${bills.length === 1 ? '' : 's'}` +
+      `${setts.length ? ` and ${setts.length} payment${setts.length === 1 ? '' : 's'}` : ''}${photos ? ` (${photos} with photos)` : ''}. ` +
+      'Then you can send friends the invite link; when they join, they pick their name. The group on this device is replaced by the shared one.',
+      { title: 'Move to a shared group?', ok: 'Move it' }))) return;
+    movingGroup = true;
+    try {
+      await loadCloud();
+      if (!cloud.user) await signInCloud();
+      await moveGroupToCloud(g, bills, setts);
+    } catch (err) {
+      if (err && (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request')) return;
+      console.warn('Move group:', err);
+      showMessage(escapeHtml(err && err.partial
+        ? `Only part of the group reached Firebase (${err.message}). Your group on this device is unchanged. Delete the new shared group "${g.name}" (Split tab → it → Edit → Delete) and try again.`
+        : "Couldn't move the group: " + ((err && err.message) || err)));
+    } finally {
+      movingGroup = false;
+    }
+  }
+
+  async function moveGroupToCloud(g, bills, setts) {
+    const { doc, collection, setDoc, writeBatch } = cloud.fb;
+    const uid = cloud.user.uid, now = Date.now();
+    // Everyone by name -> member id; '' (you) is your account
+    const ids = new Map([['', uid]]);
+    const members = { [uid]: { name: myCloudName(), uid, email: cloud.user.email || '' } };
+    const idOf = name => {
+      if (!name) return uid;
+      const k = name.toLowerCase();
+      if (!ids.has(k)) {
+        const id = 'p_' + randomId(10);
+        ids.set(k, id);
+        members[id] = { name: canonFriend(name) };
+      }
+      return ids.get(k);
+    };
+    g.members.forEach(idOf);
+    bills.forEach(e => {
+      idOf(e.split.paidBy);
+      Object.keys(e.split.shares || {}).forEach(idOf);
+      ((e.split.items && e.split.items.items) || []).forEach(x => (x.who || []).forEach(idOf));
+    });
+    setts.forEach(x => idOf(x.friend));
+
+    toast('Creating the shared group…');
+    const gref = doc(collection(cloud.db, 'groups'));
+    await setDoc(gref, { name: g.name, createdBy: uid, createdAt: now, updatedAt: now, inviteCode: randomId(24),
+      memberUids: [uid], members, joins: {}, simplify: !!g.simplify });
+    const gid = gref.id;
+
+    const fail = err => Object.assign(new Error((err && err.message) || String(err)), { partial: true });
+    try {
+      // Photos first (each is its own document), so bills can say they have one
+      const billIds = new Map(bills.map(e => [e.id, doc(collection(cloud.db, 'groups', gid, 'bills')).id]));
+      const photoMeta = new Map();
+      let done = 0;
+      for (const e of bills.filter(x => x.bill)) {
+        toast(`Uploading bill photos… ${++done} of ${bills.filter(x => x.bill).length}`);
+        const blob = await localBillBlob(e.bill);
+        if (!blob) continue; // not on this device or in sync: the bill goes without it
+        photoMeta.set(e.id, await putCloudPhoto(gid, billIds.get(e.id), blob));
+      }
+      toast('Copying bills and payments…');
+      const ops = [];
+      bills.forEach(e => {
+        const sp = e.split;
+        const shares = { [uid]: e.amount };
+        Object.entries(sp.shares || {}).forEach(([n, v]) => { shares[idOf(n)] = round2((shares[idOf(n)] || 0) + (Number(v) || 0)); });
+        const detail = detailOf(e);
+        const mine = { category: e.category, subcategory: e.subcategory || '', detail };
+        const data = {
+          title: e.note || detail || e.subcategory || e.category, date: e.date, total: sp.total,
+          paidBy: idOf(sp.paidBy), shares, mode: sp.mode || 'custom',
+          items: sp.items ? { ...sp.items, items: (sp.items.items || []).map(x => ({ ...x, who: (x.who || []).map(idOf) })) } : null,
+          category: e.category, subcategory: e.subcategory || '', cats: { [uid]: mine },
+          createdAt: e.createdAt || now, createdBy: uid, updatedAt: now, updatedBy: uid, deleted: false,
+        };
+        if (typeof sp.pos === 'number') data.pos = sp.pos;
+        if (photoMeta.has(e.id)) data.photo = photoMeta.get(e.id);
+        ops.push([doc(cloud.db, 'groups', gid, 'bills', billIds.get(e.id)), data]);
+      });
+      setts.forEach(x => {
+        const friend = idOf(x.friend);
+        const data = { from: x.dir === 'in' ? friend : uid, to: x.dir === 'in' ? uid : friend, amount: x.amount,
+          date: x.date, note: x.note || '', createdAt: x.createdAt || now, createdBy: uid, updatedAt: now, updatedBy: uid, deleted: false };
+        if (typeof x.pos === 'number') data.pos = x.pos;
+        ops.push([doc(collection(cloud.db, 'groups', gid, 'payments')), data]);
+      });
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(cloud.db);
+        ops.slice(i, i + 400).forEach(([ref, data]) => batch.set(ref, data));
+        await batch.commit();
+      }
+
+      // All there: swap this device's copies for the shared ones
+      const gone = new Set(bills.map(e => e.id));
+      const shared = bills.filter(e => e.amount > 0).map(e => {
+        const bid = billIds.get(e.id), detail = detailOf(e);
+        return { id: sharedEntryId(gid, bid), createdAt: e.createdAt || now, type: 'expense', amount: e.amount,
+          category: e.category, subcategory: e.subcategory || '', ...(detail ? { detail } : {}),
+          // The personal copy of the photo stays too, in case
+          ...(e.bill ? { bill: e.bill } : {}),
+          note: e.note || detail || e.subcategory || e.category, date: e.date, shared: { g: gid, b: bid } };
+      });
+      expenses = [...expenses.filter(e => !gone.has(e.id)), ...shared];
+      settlements = settlements.filter(x => x.group !== g.id);
+      groups = groups.filter(x => x.id !== g.id);
+      saveExpenses();
+      saveSettlements();
+      saveGroups();
+    } catch (err) {
+      throw fail(err);
+    }
+    splitNav = { group: null, friend: null, cloud: gid };
+    reorder = null;
+    render();
+    toast(`“${g.name}” is now shared`);
+    // Straight to the invite once the group has arrived
+    const waitForGroup = (tries = 0) => cloud.groups.get(gid) ? openCloudInvite(gid) : tries < 20 && setTimeout(() => waitForGroup(tries + 1), 300);
+    waitForGroup();
   }
 
   // ---- Shared groups: create, edit, leave, invite, join ----
@@ -5793,6 +5930,7 @@
     split = { on: true, group: '', cloud: gid, cloudBill: bid, friends, paidBy: b.paidBy === me ? '' : b.paidBy, mode: b.mode || 'custom', custom,
       me: (Number(shares[me]) || 0) > 0, items, pool };
     document.getElementById('expenseForm').reset();
+    resetBillForm(b.photo ? { bill: { cloud: true, gid, bid, v: b.photo.v, w: b.photo.w, h: b.photo.h } } : null);
     amountInput.value = b.total;
     updateCalc();
     const e = expenses.find(x => x.id === editingId);
@@ -5833,13 +5971,28 @@
       cloudWrite(setDoc(ref, { ...fields, category: data.category, subcategory: data.subcategory || '',
         cats: { [uid]: mine }, createdAt: now, createdBy: uid, deleted: false }));
     }
+    // The bill photo lives in the group too (groups/{gid}/photos/{bid}), so everyone can see it
+    const hadPhoto = split.cloudBill && ((cloud.bills.get(g.id) || new Map()).get(bid) || {}).photo;
+    // A photo of your own (an expense of yours moved into the group) goes up to the group as well
+    const ownPhoto = !billForm.blob && billForm.keep && !billForm.keep.cloud ? billForm.keep : null;
+    if (billForm.blob || ownPhoto) {
+      const billRef = doc(cloud.db, 'groups', g.id, 'bills', bid);
+      (billForm.blob ? Promise.resolve(billForm.blob) : localBillBlob(ownPhoto))
+        .then(blob => { if (!blob) throw new Error("the photo isn't on this device"); return putCloudPhoto(g.id, bid, blob); })
+        .then(meta => cloudWrite(updateDoc(billRef, { photo: meta })))
+        .catch(err => showMessage("The bill was saved, but its photo couldn't be: " + ((err && err.message) || err)));
+    } else if (!billForm.keep && hadPhoto) {
+      const { deleteDoc, deleteField } = cloud.fb;
+      cloudWrite(updateDoc(doc(cloud.db, 'groups', g.id, 'bills', bid), { photo: deleteField() }));
+      cloudWrite(deleteDoc(doc(cloud.db, 'groups', g.id, 'photos', bid)));
+    }
     const id = sharedEntryId(g.id, bid);
     const old = expenses.find(e => e.id === id);
     // Saving an expense of your own into a shared group moves it there
     expenses = expenses.filter(e => e.id !== id && e.id !== editingId);
     if (r.mine > 0) {
       expenses.push({ id, createdAt: old ? old.createdAt : now, type: 'expense', amount: r.mine, category: data.category,
-        subcategory: data.subcategory || '', ...(detail ? { detail } : {}), ...(old && old.bill ? { bill: old.bill } : {}),
+        subcategory: data.subcategory || '', ...(detail ? { detail } : {}), ...(old && old.bill ? { bill: old.bill } : ownPhoto ? { bill: ownPhoto } : {}),
         note: fields.title, date: data.date, shared: { g: g.id, b: bid } });
     }
     saveExpenses();
@@ -8951,11 +9104,9 @@ If the photo is not a bill or receipt, set "readable" to false.`;
       return;
     }
     // The scanned photo also becomes the expense's bill photo
-    if (!split.cloud) {
-      if (billForm.url) URL.revokeObjectURL(billForm.url);
-      Object.assign(billForm, { blob: photo.blob, w: photo.w, h: photo.h, url: URL.createObjectURL(photo.blob) });
-      renderBillForm();
-    }
+    if (billForm.url) URL.revokeObjectURL(billForm.url);
+    Object.assign(billForm, { blob: photo.blob, w: photo.w, h: photo.h, url: URL.createObjectURL(photo.blob) });
+    renderBillForm();
     let data;
     try {
       data = await readBill(photo.blob);
@@ -9217,7 +9368,14 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     document.getElementById('billField').hidden = false;
     renderBillForm();
     // A thumbnail if the photo is already on this device (otherwise "Show bill" fetches it)
-    if (billForm.keep) {
+    if (billForm.keep && billForm.keep.cloud) {
+      const want = billForm.keep;
+      loadCloudPhoto(want).then(blob => {
+        if (!blob || billForm.keep !== want) return;
+        billForm.url = URL.createObjectURL(blob);
+        renderBillForm();
+      }).catch(() => {});
+    } else if (billForm.keep) {
       const want = billForm.keep.id;
       billGet(want).then(rec => {
         if (!rec || !billForm.keep || billForm.keep.id !== want) return;
@@ -9319,6 +9477,17 @@ If the photo is not a bill or receipt, set "readable" to false.`;
 
   // Show a saved expense's photo, fetching it from Drive/GitHub if this device doesn't have it
   async function openBill(bill) {
+    if (bill.cloud) {
+      showBillMessage('Loading the bill from the shared group…');
+      try {
+        const blob = await loadCloudPhoto(bill);
+        if (!blob) return showBillMessage("This photo isn't in the shared group any more.");
+        if (document.getElementById('billViewer').classList.contains('open')) showBillBlob(blob);
+      } catch (err) {
+        showBillMessage(escapeHtml("Couldn't load the photo: " + ((err && err.message) || err)));
+      }
+      return;
+    }
     try {
       const rec = await billGet(bill.id);
       if (rec) return showBillBlob(rec.blob);
@@ -9342,6 +9511,72 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     if (ev.target.tagName === 'IMG') ev.currentTarget.classList.toggle('zoomed');
   });
   document.getElementById('billViewerClose').addEventListener('click', () => closeModal('billViewer'));
+
+  // ---- Bill photos in shared groups ----
+  // Kept in Firestore next to the bill (groups/{gid}/photos/{bid}: { data: base64 JPEG, type, w, h, size }),
+  // so it needs no Firebase Storage (which needs a paid plan). A Firestore document holds at most 1 MB, so
+  // the photo is shrunk a little more than personal ones. The bill keeps photo: { v, w, h } to say it has one.
+  const CLOUD_PHOTO_MAX = 880000; // base64 characters, leaving room in the 1 MB document
+  const cloudPhotoCache = new Map(); // 'gid/bid/v' -> Blob, for this session
+
+  async function shrinkForCloud(blob) {
+    let img;
+    try { img = await createImageBitmap(blob); } catch {
+      img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Couldn't read the photo"));
+        el.src = URL.createObjectURL(blob);
+      });
+    }
+    const w0 = img.width || img.naturalWidth, h0 = img.height || img.naturalHeight;
+    for (const [side, q] of [[1400, 0.7], [1280, 0.62], [1100, 0.55], [900, 0.5], [720, 0.45]]) {
+      const scale = Math.min(1, side / Math.max(w0, h0));
+      const w = Math.round(w0 * scale), h = Math.round(h0 * scale);
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+      const out = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', q));
+      if (!out) continue;
+      const data = await blobToBase64(out);
+      if (data.length <= CLOUD_PHOTO_MAX) return { data, w, h, size: out.size, blob: out };
+    }
+    throw new Error('The photo is too big to share, even shrunk.');
+  }
+
+  // Upload a bill's photo to its shared group; returns what to put on the bill
+  async function putCloudPhoto(gid, bid, blob) {
+    const p = await shrinkForCloud(blob);
+    const { doc, setDoc } = cloud.fb;
+    const v = Date.now();
+    await setDoc(doc(cloud.db, 'groups', gid, 'photos', bid), {
+      data: p.data, type: 'image/jpeg', w: p.w, h: p.h, size: p.size, v, updatedAt: v, updatedBy: cloud.user.uid,
+    });
+    cloudPhotoCache.set(`${gid}/${bid}/${v}`, p.blob);
+    return { v, w: p.w, h: p.h };
+  }
+
+  async function loadCloudPhoto({ gid, bid, v }) {
+    const key = `${gid}/${bid}/${v}`;
+    if (cloudPhotoCache.has(key)) return cloudPhotoCache.get(key);
+    await loadCloud();
+    const snap = await cloud.fb.getDoc(cloud.fb.doc(cloud.db, 'groups', gid, 'photos', bid));
+    if (!snap.exists()) return null;
+    const bin = atob(snap.data().data || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: snap.data().type || 'image/jpeg' });
+    cloudPhotoCache.set(key, blob);
+    return blob;
+  }
+
+  // A personal bill photo as a Blob: from this device, or from Drive/GitHub if it's synced there
+  async function localBillBlob(bill) {
+    try { const rec = await billGet(bill.id); if (rec) return rec.blob; } catch {}
+    if (!syncConfig || (syncConfig.provider === 'google' && !googleTokenValid())) return null;
+    try { return await remoteBillDownload(bill.id); } catch { return null; }
+  }
 
   // ---- Sync: upload new photos, delete removed ones, tidy this device ----
   let billSyncing = false;

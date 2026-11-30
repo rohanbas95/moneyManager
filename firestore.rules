@@ -8,6 +8,7 @@ rules_version = '2';
 //   groups/{gid}/bills/{bid}      shared bills
 //   groups/{gid}/payments/{pid}   settle-up payments
 //   groups/{gid}/upi/{uid}        each member's UPI ID: { vpa }
+//   groups/{gid}/photos/{bid}     a bill's photo: { data (base64 JPEG), type, w, h, size, v }
 // Personal expenses never come here; they stay on each person's device and their own sync.
 
 service cloud.firestore {
@@ -62,6 +63,16 @@ service cloud.firestore {
           && request.resource.data.shares is map
           && request.resource.data.paidBy is string;
         allow delete: if false; // bills are soft-deleted (deleted: true) so every device can catch up
+      }
+
+      // A bill's photo (base64 JPEG), one document per bill, kept under Firestore's 1 MB limit
+      match /photos/{bid} {
+        allow read: if isGroupMember();
+        allow create, update: if isGroupMember()
+          && request.resource.data.data is string
+          && request.resource.data.data.size() <= 900000
+          && request.resource.data.type == 'image/jpeg';
+        allow delete: if isGroupMember();
       }
 
       // Each member's UPI ID, so others can pay them; only that person can set or remove it
