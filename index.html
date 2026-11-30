@@ -4861,6 +4861,10 @@
     appId: '1:340409300891:web:22f507c3f0b47550f3d33e',
   };
   const FIREBASE_SDK = 'https://www.gstatic.com/firebasejs/13.0.0/';
+  // App Check proves requests come from this app. Firebase AI Logic (bill scanning, the assistant) rejects
+  // requests without it when App Check is enforced. Put the reCAPTCHA v3 *site* key registered for this
+  // web app in Firebase console → App Check here; leave empty to not use App Check.
+  const APP_CHECK_SITE_KEY = '';
   const CLOUD_KEY = 'moneyManager.cloud.v1'; // set once signed in here, so it reconnects on start
   const JOIN_PREFIX = '#join=';
   // For testing against local Firebase emulators: open the app from this computer with ?emulator
@@ -4888,6 +4892,12 @@
           .map(m => import(FIREBASE_SDK + m + '.js')));
         cloud.fb = { ...app, ...auth, ...fs };
         const fbApp = cloud.app = app.initializeApp(FIREBASE_CONFIG);
+        if (APP_CHECK_SITE_KEY && !CLOUD_EMULATOR) {
+          try {
+            const ac = await import(FIREBASE_SDK + 'firebase-app-check.js');
+            ac.initializeAppCheck(fbApp, { provider: new ac.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), isTokenAutoRefreshEnabled: true });
+          } catch (err) { console.warn('App Check:', err); }
+        }
         cloud.auth = auth.getAuth(fbApp);
         // Kept on the device too, so shared groups open (and take new bills) offline
         cloud.db = fs.initializeFirestore(fbApp, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
@@ -8270,6 +8280,10 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     try { extra = err && err.customErrorData ? ' ' + JSON.stringify(err.customErrorData.errorDetails || err.customErrorData) : ''; } catch {}
     const msg = String((err && err.message) || err) + extra;
     if (/api-not-enabled|not been used|disabled|AI Logic/i.test(msg)) return 'Bill scanning isn\'t switched on for this app yet (Firebase console → AI Logic → Get started).';
+    // Google's reply is "Firebase App Check token is invalid.", though the SDK's message can cut it to "[401 ] Firebase"
+    if (/app ?check|\[401 *\] *Firebase/i.test(msg)) return APP_CHECK_SITE_KEY
+      ? 'Firebase App Check rejected the request. Check the reCAPTCHA site key in the app matches the one registered in Firebase console → App Check, and that this website\'s domain is allowed on that reCAPTCHA key.'
+      : 'Firebase App Check is switched on for Firebase AI Logic, and this app isn\'t set up for App Check yet. Either set "Firebase AI Logic" to Unenforced in Firebase console → App Check → APIs (it can take ~15 minutes to apply), or register the app for App Check with reCAPTCHA and add its site key to the app.';
     if (/401|unauthenticated|invalid authentication/i.test(msg)) return 'Firebase rejected the request (401). Usually the app\'s API key can\'t call the AI service: in Google Cloud → APIs &amp; Services → Credentials, open the Browser key and make sure "Firebase AI Logic API" and "Firebase Installations API" are allowed (or restrictions are off), and that "Firebase AI Logic" is switched on in the Firebase console. If you\'re signed in for shared groups, signing out and in again also refreshes the token. Details: ' + escapeHtml(msg.slice(0, 160));
     if (/timeout|timed out|aborted/i.test(msg)) return 'Gemini didn\'t answer in time. If you recently changed API key restrictions in Google Cloud, check the "Gemini Developer API key" has no website restriction and the browser key allows "Firebase AI Logic API". Otherwise try again.';
     if (/blocked|referer|referrer|API_KEY|403/i.test(msg)) return 'Google blocked the request with this app\'s API key: ' + escapeHtml(msg.slice(0, 200)) + '<br>Check the key\'s website and API restrictions in Google Cloud.';
