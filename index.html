@@ -1038,7 +1038,12 @@
   .bill-viewer-body.zoomed { align-items: flex-start; justify-content: flex-start; }
   .bill-viewer-body.zoomed img { max-width: none; max-height: none; cursor: zoom-out; }
   .bill-viewer-body .msg { color: #fff; text-align: center; padding: 24px; line-height: 1.6; opacity: 0.9; }
-  .scan-btn { width: 100%; margin-bottom: 12px; }
+  .scan-btns { display: flex; gap: 8px; margin-bottom: 12px; }
+  .scan-btns .scan-btn { flex: 1; margin-bottom: 0; padding-left: 8px; padding-right: 8px; }
+  .items-summary { margin: -4px 0 12px; padding: 10px 12px; border-radius: 10px; background: var(--card); font-size: 13px; }
+  .items-summary .row { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; font-variant-numeric: tabular-nums; }
+  .items-summary .row .who { color: var(--muted); font-size: 12px; }
+  .items-summary .link-btn { margin-top: 6px; }
   .scan-head { font-size: 14px; color: var(--muted); margin-bottom: 8px; }
   .scan-head b { color: var(--text); }
   .scan-warn { margin: 8px 0; padding: 10px 12px; border-radius: 10px; font-size: 13px; background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--text); }
@@ -1200,7 +1205,11 @@
       <div id="splitField">
         <label class="split-toggle"><input type="checkbox" id="splitOn"> 👥 Split with friends</label>
         <div class="split-box" id="splitBox" hidden>
-          <button type="button" class="btn secondary scan-btn" id="scanBtn">📷 Scan bill &amp; split by items</button>
+          <div class="scan-btns">
+            <button type="button" class="btn secondary scan-btn" id="scanBtn">📷 Scan bill</button>
+            <button type="button" class="btn secondary scan-btn" id="itemsBtn">🍽️ Split by dishes</button>
+          </div>
+          <div id="splitItems"></div>
           <input type="file" id="scanInput" accept="image/*" hidden>
           <label for="splitGroup" style="margin-top:0">Group (optional)</label>
           <select id="splitGroup"></select>
@@ -3698,6 +3707,8 @@
       if (split.cloud) return saveCloudBill(data, r);
       data.amount = r.mine;
       data.split = { total: r.total, paidBy: split.paidBy, mode: split.mode, shares: r.shares };
+      if (!split.me) data.split.me = false;
+      if (split.items) data.split.items = split.items;
       // Friends added to a group's bill join the group
       const g = findGroup(split.group);
       if (g) {
@@ -3803,7 +3814,8 @@
 
   function newSplit() {
     // cloud / cloudBill: a shared group (and bill being edited); friends are then member ids
-    return { on: false, group: '', cloud: '', cloudBill: '', friends: [], paidBy: '', mode: 'equal', custom: {} };
+    // me: false = you're not one of the people it's split between (you paid for friends); items: dish-by-dish breakdown
+    return { on: false, group: '', cloud: '', cloudBill: '', friends: [], paidBy: '', mode: 'equal', custom: {}, me: true, items: null };
   }
 
   function splitFromEntry(e) {
@@ -3812,7 +3824,8 @@
     if (e.split.paidBy && !friends.includes(e.split.paidBy)) friends.push(e.split.paidBy);
     const custom = { '': String(e.amount) };
     friends.forEach(f => { custom[f] = String((e.split.shares || {})[f] || 0); });
-    return { on: true, group: findGroup(e.split.group) ? e.split.group : '', friends, paidBy: e.split.paidBy || '', mode: e.split.mode || 'equal', custom };
+    return { on: true, group: findGroup(e.split.group) ? e.split.group : '', friends, paidBy: e.split.paidBy || '', mode: e.split.mode || 'equal', custom,
+      me: e.split.me !== false, items: e.split.items ? JSON.parse(JSON.stringify(e.split.items)) : null };
   }
 
   // Friends on an entry (for search)
@@ -3878,13 +3891,15 @@
     if (!split.friends.length) { out.error = 'Add at least one friend to split with.'; return out; }
     if (!(total > 0)) { out.error = 'Enter the total bill above.'; return out; }
     if (split.mode === 'equal') {
-      // Friends get an even share; any odd paisa stays with you
-      const each = Math.floor(total / (split.friends.length + 1) * 100) / 100;
+      // Everyone in the split gets an even share; any odd paisa stays with you (or the first friend if you're out)
+      const each = Math.floor(total / (split.friends.length + (split.me ? 1 : 0)) * 100) / 100;
       split.friends.forEach(f => { out.shares[f] = each; });
-      out.mine = round2(total - each * split.friends.length);
+      const rest = round2(total - each * split.friends.length);
+      if (split.me) out.mine = rest;
+      else out.shares[split.friends[0]] = round2(each + rest);
     } else {
       const val = k => evalAmount(split.custom[k] || '0');
-      const vals = [val(''), ...split.friends.map(val)];
+      const vals = [split.me ? val('') : 0, ...split.friends.map(val)];
       if (vals.some(v => v === null || v < 0)) { out.error = 'Each share must be a number.'; return out; }
       out.mine = vals[0];
       split.friends.forEach((f, i) => { out.shares[f] = vals[i + 1]; });
@@ -3892,8 +3907,9 @@
       if (left > 0) out.error = `${formatMoney(left)} of the bill isn't assigned yet.`;
       if (left < 0) out.error = `Shares add up to ${formatMoney(-left)} more than the bill.`;
     }
+    if (!out.error && !split.me && split.paidBy) out.error = "If you're not in the split, you must be the one who paid.";
     // A shared group's bill can leave you out (nothing goes into your expenses then)
-    if (!out.error && !(out.mine > 0) && !split.cloud) out.error = 'Your share must be more than ₹0. For money you only lent, use Settle up in the Split tab.';
+    if (!out.error && split.me && !(out.mine > 0) && !split.cloud) out.error = 'Your share must be more than ₹0. If you only paid for friends, untick yourself under "With".';
     return out;
   }
 
@@ -3915,7 +3931,9 @@
       // In a shared group, people come from the group: left-out members can be tapped back in
       const g = split.cloud && cloud.groups.get(split.cloud);
       const leftOut = g ? activeMembers(g).filter(id => id !== myMemberId(g) && !split.friends.includes(id)) : [];
-      document.getElementById('splitFriends').innerHTML = split.friends.map((f, i) =>
+      document.getElementById('splitFriends').innerHTML =
+        (split.me ? `<span class="chip">You<button type="button" data-toggle-me aria-label="Leave yourself out of this split">✕</button></span>`
+          : `<button type="button" class="chip off" data-toggle-me>+ You</button>`) + split.friends.map((f, i) =>
         `<span class="chip">${escapeHtml(splitName(f))}<button type="button" data-remove="${i}" aria-label="Remove ${escapeHtml(splitName(f))}">✕</button></span>`).join('') +
         leftOut.map(id => `<button type="button" class="chip off" data-include="${escapeHtml(id)}">+ ${escapeHtml(splitName(id))}</button>`).join('');
       document.getElementById('splitAddRow').hidden = !!split.cloud;
@@ -3924,8 +3942,9 @@
       document.getElementById('splitPaidBy').value = split.paidBy;
       document.querySelectorAll('#splitMode button').forEach(b => b.classList.toggle('active', b.dataset.mode === split.mode));
     }
+    renderSplitItems();
     const r = computeSplit();
-    const people = [['', 'You'], ...split.friends.map(f => [f, splitName(f)])];
+    const people = [...(split.me ? [['', 'You']] : []), ...split.friends.map(f => [f, splitName(f)])];
     const sharesEl = document.getElementById('splitShares');
     if (split.mode === 'equal') {
       sharesEl.innerHTML = split.friends.length && r.total > 0 ? people.map(([k, label]) =>
@@ -3943,9 +3962,23 @@
       const owe = split.paidBy
         ? (r.mine > 0 ? `You owe ${splitName(split.paidBy)} ${formatMoney(r.mine)}.` : `${splitName(split.paidBy)} paid; you're not in this one.`)
         : `Friends owe you ${formatMoney(r.total - r.mine)}.`;
-      summary.textContent = r.mine > 0 ? `Your share ${formatMoney(r.mine)} goes into your expenses. ${owe}`
+      summary.textContent = !split.me ? `You're not in this split, so nothing goes into your expenses. ${owe}`
+        : r.mine > 0 ? `Your share ${formatMoney(r.mine)} goes into your expenses. ${owe}`
         : `Your share is ₹0, so nothing goes into your expenses. ${owe}`;
     }
+  }
+
+  // The saved dish-by-dish breakdown, shown under the buttons so it can be seen (and reopened) later
+  function renderSplitItems() {
+    const el = document.getElementById('splitItems'), it = split.items;
+    document.getElementById('itemsBtn').textContent = it ? '🍽️ Edit dishes' : '🍽️ Split by dishes';
+    if (!it) { el.innerHTML = ''; return; }
+    const names = (list) => !list.length ? 'everyone' : list.map(k => k === '' ? 'You' : splitName(k)).join(', ');
+    const charges = it.charges.reduce((t, c) => t + (Number(c.amount) || 0), 0);
+    el.innerHTML = `<div class="items-summary">${it.merchant ? `<b>${escapeHtml(it.merchant)}</b>` : '<b>Dishes</b>'}` +
+      it.items.map(x => `<div class="row"><span>${escapeHtml(x.name)} <span class="who">· ${escapeHtml(names(x.who))}</span></span><span>${formatMoney(x.amount)}</span></div>`).join('') +
+      (charges ? `<div class="row"><span class="who">Taxes &amp; charges (shared in proportion)</span><span>${formatMoney(charges)}</span></div>` : '') +
+      `</div>`;
   }
 
   function addSplitFriend() {
@@ -3973,6 +4006,12 @@
     }
   });
   document.getElementById('splitFriends').addEventListener('click', ev => {
+    if (ev.target.closest('[data-toggle-me]')) {
+      split.me = !split.me;
+      if (split.mode === 'custom' && split.me && !split.custom['']) split.custom[''] = '0';
+      split.items = null; // the dish breakdown no longer matches
+      return renderSplit();
+    }
     const inc = ev.target.closest('[data-include]');
     if (inc) {
       split.friends.push(inc.dataset.include);
@@ -3983,6 +4022,7 @@
     const [gone] = split.friends.splice(Number(b.dataset.remove), 1);
     if (split.paidBy === gone) split.paidBy = '';
     delete split.custom[gone];
+    split.items = null;
     renderSplit();
   });
   document.getElementById('splitPaidBy').addEventListener('change', ev => { split.paidBy = ev.target.value; renderSplit(false); });
@@ -4030,12 +4070,14 @@
       }
     }
     split.mode = b.dataset.mode;
+    split.items = null;
     renderSplit();
   });
   document.getElementById('splitShares').addEventListener('input', ev => {
     const k = ev.target.dataset.share;
     if (k === undefined) return;
     split.custom[k] = ev.target.value;
+    split.items = null;
     renderSplit(false);
   });
 
@@ -5447,7 +5489,9 @@
     const custom = { '': String(Number(shares[me]) || 0) };
     friends.forEach(id => { custom[id] = String(Number(shares[id]) || 0); });
     editingId = sharedEntryId(gid, bid);
-    split = { on: true, group: '', cloud: gid, cloudBill: bid, friends, paidBy: b.paidBy === me ? '' : b.paidBy, mode: b.mode || 'custom', custom };
+    const items = b.items ? { ...b.items, items: (b.items.items || []).map(x => ({ ...x, who: (x.who || []).map(k => k === me ? '' : k) })), charges: b.items.charges || [] } : null;
+    split = { on: true, group: '', cloud: gid, cloudBill: bid, friends, paidBy: b.paidBy === me ? '' : b.paidBy, mode: b.mode || 'custom', custom,
+      me: (Number(shares[me]) || 0) > 0, items };
     document.getElementById('expenseForm').reset();
     amountInput.value = b.total;
     updateCalc();
@@ -5476,6 +5520,8 @@
     const fields = {
       title: data.note || data.subcategory || data.category, date: data.date, total: r.total,
       paidBy: split.paidBy || me, shares: { [me]: r.mine, ...r.shares }, mode: split.mode,
+      // dishes: '' (you) is stored as your member id so everyone sees who it is
+      items: split.items ? { ...split.items, items: split.items.items.map(x => ({ ...x, who: x.who.map(k => k || me) })) } : null,
       updatedAt: now, updatedBy: uid,
     };
     let bid = split.cloudBill;
@@ -8221,6 +8267,7 @@ If the photo is not a bill or receipt, set "readable" to false.`;
   function scanError(err) {
     const msg = String((err && err.message) || err);
     if (/api-not-enabled|not been used|disabled|AI Logic/i.test(msg)) return 'Bill scanning isn\'t switched on for this app yet (Firebase console → AI Logic → Get started).';
+    if (/401|unauthenticated|invalid authentication/i.test(msg)) return 'Firebase rejected the request (401). Usually the app\'s API key can\'t call the AI service: in Google Cloud → APIs &amp; Services → Credentials, open the Browser key and make sure "Firebase AI Logic API" and "Firebase Installations API" are allowed (or restrictions are off), and that "Firebase AI Logic" is switched on in the Firebase console. If you\'re signed in for shared groups, signing out and in again also refreshes the token. Details: ' + escapeHtml(msg.slice(0, 160));
     if (/timeout|timed out|aborted/i.test(msg)) return 'Gemini didn\'t answer in time. If you recently changed API key restrictions in Google Cloud, check the "Gemini Developer API key" has no website restriction and the browser key allows "Firebase AI Logic API". Otherwise try again.';
     if (/blocked|referer|referrer|API_KEY|403/i.test(msg)) return 'Google blocked the request with this app\'s API key: ' + escapeHtml(msg.slice(0, 200)) + '<br>Check the key\'s website and API restrictions in Google Cloud.';
     if (/quota|429|exhausted/i.test(msg)) return 'Bill scanning has hit its free daily limit. Try again later, or enter the amounts yourself.';
@@ -8271,9 +8318,29 @@ If the photo is not a bill or receipt, set "readable" to false.`;
         name: String(it.name || 'Item').slice(0, 60) + (it.quantity > 1 ? ` ×${it.quantity}` : ''), amount: num(it.amount), who: [],
       })),
       charges: (Array.isArray(data.charges) ? data.charges : []).slice(0, 20).map(c => ({ name: String(c.name || 'Charge').slice(0, 40), amount: num(c.amount) })),
-      people: [{ key: '', name: 'You' }, ...split.friends.map(f => ({ key: f, name: splitName(f) }))],
+      people: scanPeople(),
     };
     renderScan();
+  });
+
+  // Who the items can go to: you (unless you're out of the split) and each friend
+  const scanPeople = () => [...(split.me ? [{ key: '', name: 'You' }] : []), ...split.friends.map(f => ({ key: f, name: splitName(f) }))];
+
+  // Dish-by-dish split typed in by hand (or the saved one, to look at or change)
+  document.getElementById('itemsBtn').addEventListener('click', () => {
+    const saved = split.items;
+    scan = {
+      merchant: saved ? saved.merchant : '', note: '', manual: true,
+      total: evalAmount(amountInput.value) || 0,
+      items: saved ? saved.items.map(x => ({ name: x.name, amount: x.amount, who: [...x.who] })) : [{ name: '', amount: 0, who: [] }],
+      charges: saved ? saved.charges.map(c => ({ ...c })) : [],
+      people: scanPeople(),
+    };
+    // Someone in the saved split who isn't in the form any more is dropped from their dishes
+    scan.items.forEach(it => { it.who = it.who.filter(k => scan.people.some(p => p.key === k)); });
+    document.getElementById('scanUse').disabled = true;
+    renderScan();
+    openModal('scanModal');
   });
 
   const scanSum = list => round2(list.reduce((t, x) => t + (Number(x.amount) || 0), 0));
@@ -8289,8 +8356,9 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     const itemsTotal = scanSum(scan.items), charges = scanSum(scan.charges), total = round2(itemsTotal + charges);
     const out = {};
     keys.forEach(k => { out[k] = round2(sub[k] + charges * (itemsTotal ? sub[k] / itemsTotal : 1 / keys.length)); });
-    // Paise lost to rounding go to you, so the shares add up to the bill exactly
-    out[''] = round2(out[''] + total - keys.reduce((t, k) => t + out[k], 0));
+    // Paise lost to rounding go to you (or the first person if you're not in it), so the shares add up to the bill exactly
+    const odd = keys.includes('') ? '' : keys[0];
+    if (odd !== undefined) out[odd] = round2(out[odd] + total - keys.reduce((t, k) => t + out[k], 0));
     return { out, total, itemsTotal, charges };
   }
 
@@ -8299,8 +8367,8 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     const items = s.items.map((it, i) => `
       <div class="scan-item" data-item="${i}">
         <div class="scan-item-top">
-          <input class="scan-name" value="${escapeHtml(it.name)}" aria-label="Item name" data-field="name">
-          <input class="scan-amt" value="${it.amount}" inputmode="decimal" aria-label="Amount" data-field="amount">
+          <input class="scan-name" value="${escapeHtml(it.name)}" placeholder="Dish" aria-label="Item name" data-field="name">
+          <input class="scan-amt" value="${it.amount || ''}" placeholder="0" inputmode="decimal" aria-label="Amount" data-field="amount">
           <button type="button" data-remove-item="${i}" aria-label="Remove item">✕</button>
         </div>
         <div class="chips">${s.people.map(p => `<button type="button" class="chip scan-who${it.who.includes(p.key) ? ' on' : ''}" data-who="${escapeHtml(p.key)}">${escapeHtml(p.name)}</button>`).join('')}
@@ -8316,9 +8384,10 @@ If the photo is not a bill or receipt, set "readable" to false.`;
       </div>`).join('');
     document.getElementById('scanBody').innerHTML = `
       <div class="scan-head">${s.merchant ? `<b>${escapeHtml(s.merchant)}</b> · ` : ''}${s.items.length} item${s.items.length === 1 ? '' : 's'}${s.total ? ` · bill total <b>${formatMoney(s.total)}</b>` : ''}</div>
+      <label class="split-toggle" style="margin:0 0 8px"><input type="checkbox" id="scanMe"${s.people.some(p => !p.key) ? ' checked' : ''}> I had some of it too</label>
       ${s.note ? `<div class="scan-warn">Gemini says: ${escapeHtml(s.note)}</div>` : ''}
       <div id="scanCheck"></div>
-      <p class="hint" style="margin-top:4px">Tap who had each item. Items with nobody picked are shared by everyone. Fix any name or amount Gemini got wrong.</p>
+      <p class="hint" style="margin-top:4px">Tap who had each item. Items with nobody picked are shared by everyone.${s.manual ? '' : ' Fix any name or amount Gemini got wrong.'}</p>
       ${split.cloud ? '' : `<div class="add-row" style="margin-top:8px">
         <input type="text" id="scanPerson" list="friendList" placeholder="Add someone who was there" autocomplete="off">
         <button type="button" class="btn secondary small" id="scanPersonAdd">Add</button></div>`}
@@ -8338,8 +8407,9 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     const off = scan.total && Math.abs(total - scan.total) >= 1;
     document.getElementById('scanCheck').innerHTML = off
       ? `<div class="scan-warn">Items ${formatMoney(itemsTotal)} + charges ${formatMoney(charges)} = ${formatMoney(total)}, but the bill says ${formatMoney(scan.total)}. Check the amounts below.</div>` : '';
-    document.getElementById('scanUse').disabled = !(total > 0) || scan.people.length < 2;
-    document.getElementById('scanUse').textContent = scan.people.length < 2 ? 'Add someone to split with' : 'Use this split';
+    const noFriend = !scan.people.some(p => p.key);
+    document.getElementById('scanUse').disabled = !(total > 0) || noFriend;
+    document.getElementById('scanUse').textContent = noFriend ? 'Add someone to split with' : 'Use this split';
   }
 
   function addScanPerson() {
@@ -8369,6 +8439,15 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     if (ev.target.closest('[data-add-charge]')) { scan.charges.push({ name: 'Charge', amount: 0 }); return renderScan(); }
     if (ev.target.id === 'scanPersonAdd') addScanPerson();
   });
+  scanBody.addEventListener('change', ev => {
+    if (!scan || ev.target.id !== 'scanMe') return;
+    if (ev.target.checked) scan.people.unshift({ key: '', name: 'You' });
+    else {
+      scan.people = scan.people.filter(p => p.key);
+      scan.items.forEach(it => { it.who = it.who.filter(k => k); });
+    }
+    renderScan();
+  });
   scanBody.addEventListener('keydown', ev => {
     if (ev.target.id === 'scanPerson' && ev.key === 'Enter') { ev.preventDefault(); addScanPerson(); }
   });
@@ -8390,9 +8469,16 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     const friends = scan.people.filter(p => p.key).map(p => p.key);
     friends.forEach(f => { if (!split.friends.includes(f)) split.friends.push(f); });
     split.on = true;
+    split.me = scan.people.some(p => !p.key);
     split.mode = 'custom';
-    split.custom = { '': String(out['']) };
+    split.custom = { '': String(split.me ? out[''] : 0) };
     split.friends.forEach(f => { split.custom[f] = String(out[f] || 0); });
+    // Keep the breakdown with the bill so it can be seen again later
+    split.items = {
+      merchant: scan.merchant,
+      items: scan.items.filter(x => x.name.trim() || x.amount).map(x => ({ name: x.name.trim() || 'Item', amount: x.amount, who: [...x.who] })),
+      charges: scan.charges.filter(c => c.amount).map(c => ({ name: c.name.trim() || 'Charge', amount: c.amount })),
+    };
     amountInput.value = String(total);
     updateCalc();
     const note = document.getElementById('note');
@@ -8723,7 +8809,7 @@ If the photo is not a bill or receipt, set "readable" to false.`;
         const existing = new Set(expenses.map(e => e.id));
         // Entries you deleted stay deleted, even if an older backup still has them
         const added = incoming.filter(e => e && e.id && !existing.has(e.id) && !deleted.entries[e.id] &&
-          e.amount > 0 && e.date && e.category);
+          (e.amount > 0 || (e.amount === 0 && e.split)) && e.date && e.category);
         expenses.push(...added);
         saveExpenses();
         if (Array.isArray(parsed.settlements)) {
