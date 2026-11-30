@@ -1024,6 +1024,22 @@
   .report-head .nm { padding-left: 22px; }
   .transfer-row { display: flex; align-items: center; gap: 10px; padding: 10px 4px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 14px; }
   .transfer-row:last-of-type { border-bottom: none; }
+  /* Who owes whom: one swipeable slide per person */
+  .owe-jump { display: flex; gap: 6px; overflow-x: auto; margin: 0 -2px 10px; padding: 2px; scrollbar-width: none; }
+  .owe-jump::-webkit-scrollbar { display: none; }
+  .owe-jump .chip { flex: none; margin: 0; cursor: pointer; }
+  .owe-jump .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .owe-track { display: flex; gap: 10px; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; margin: 0 -4px; padding: 0 4px 4px; }
+  .owe-track::-webkit-scrollbar { display: none; }
+  .owe-slide { flex: 0 0 86%; scroll-snap-align: start; padding: 12px; border-radius: 12px; background: var(--bg); box-sizing: border-box; }
+  .owe-slide .owe-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .owe-slide .avatar { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; background: var(--card); flex: none; }
+  .owe-slide .owe-name { font-weight: 700; }
+  .owe-slide .owe-net { font-size: 13px; }
+  .owe-slide h4 { margin: 10px 0 2px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .owe-slide .owe-row { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .owe-slide .owe-row .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .owe-slide .owe-none { font-size: 13px; color: var(--muted); padding: 4px 0; }
   .transfer-row .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .transfer-row .arrow { color: var(--muted); padding: 0 4px; }
   .transfer-row .amt { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -4220,7 +4236,7 @@
     const el = document.getElementById('splitContent');
     if (splitNav.cloud) {
       const cg = cloud.groups.get(splitNav.cloud);
-      if (cg) { renderCloudGroupView(el, cg); return paintReportSelection(); }
+      if (cg) { renderCloudGroupView(el, cg); if (oweSel) showOweSlide(oweSel, false); return paintReportSelection(); }
       if (cloud.user) {
         el.innerHTML = `<div class="card"><div class="friend-head"><button class="back-btn" data-action="split-back">‹ Split</button>
           <h2>☁️ Loading…</h2></div><p class="hint">Waiting for the shared group. If it doesn't appear, you may no longer be in it.</p>
@@ -4234,7 +4250,7 @@
     const friends = friendBalances();
     const g = findGroup(splitNav.group);
     const f = !g && splitNav.friend && friends.find(x => x.name.toLowerCase() === splitNav.friend.toLowerCase());
-    if (g) { renderGroupView(el, g); return paintReportSelection(); }
+    if (g) { renderGroupView(el, g); if (oweSel) showOweSlide(oweSel, false); return paintReportSelection(); }
     if (f) return renderFriendView(el, f);
     splitNav = { group: null, friend: null, cloud: null };
 
@@ -4316,6 +4332,7 @@
         ${members.length ? sortByBalance(members).map(x => friendRowHtml(x, 'Tap to settle up in this group')).join('')
           : '<p class="hint" style="margin-top:0">No members yet. Tap Edit to add some.</p>'}
       </div>
+      ${whoOwesWhomHtml(localWhoOwes(g, simp))}
       ${simp ? transfersHtml(simp.transfers, { local: g.id }) : ''}
       ${spendingReportHtml(localGroupSpending(g))}
       ${groupCatsHtml(localGroupCats(g))}
@@ -4361,6 +4378,8 @@
     const tr = ev.target.closest('[data-transfer]');
     if (tr) return recordTransfer(Number(tr.dataset.transfer));
     if (handleGroupCatsClick(ev)) return;
+    const jump = ev.target.closest('[data-owe-jump]');
+    if (jump) return showOweSlide(jump.dataset.oweJump);
     const rep = ev.target.closest('[data-report]');
     if (rep) {
       reportSel = reportSel === rep.dataset.report ? null : rep.dataset.report;
@@ -4368,7 +4387,7 @@
     }
     if (handleCloudClick(ev)) return;
     const groupRow = ev.target.closest('[data-group]');
-    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; gcState.who = 'all'; gcState.sel = null; window.scrollTo(0, 0); return renderSplitTab(); }
+    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; window.scrollTo(0, 0); return renderSplitTab(); }
     const row = ev.target.closest('[data-friend]');
     if (row) {
       // Inside a group, tapping a member settles up within the group
@@ -5183,7 +5202,7 @@
       transfers = simplifyDebts(nets);
       rows.forEach(r => { r.bal = transferBalance(transfers, me, r.id); });
     }
-    return { me, rows, items, transfers, ...owedTotals(rows) };
+    return { me, rows, items, transfers, debt, ...owedTotals(rows) };
   }
 
   function cloudCardHtml() {
@@ -5291,6 +5310,7 @@
           </div>`;
         }).join('') : '<p class="hint" style="margin-top:0">Just you so far. Tap Invite to bring friends in, or Edit to add them by name.</p>'}
       </div>
+      ${whoOwesWhomHtml(cloudWhoOwes(g, t))}
       ${t.transfers ? transfersHtml(t.transfers, { cloud: g.id, me: t.me }) : ''}
       ${spendingReportHtml(cloudGroupSpending(g))}
       ${groupCatsHtml(cloudGroupCats(g))}
@@ -5305,7 +5325,7 @@
   function handleCloudClick(ev) {
     const gid = splitNav.cloud;
     const row = ev.target.closest('[data-cloud-group]');
-    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
+    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
     const claim = ev.target.closest('[data-claim]');
     if (claim) { claimCloudMember(gid, claim.dataset.claim); return true; }
     const member = ev.target.closest('[data-member]');
@@ -7429,6 +7449,130 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
     const transfers = simplifyDebts(nets).map(x => ({ ...x, fromName: names.get(x.from), toName: names.get(x.to) }));
     return { transfers, balWith: name => transferBalance(transfers, '', name.toLowerCase()) };
   }
+
+  // ---- Who owes whom: for everyone in a group, who pays them and whom they pay ----
+  // With Simplify debts on, these are the simplified payments; otherwise each pair's bills netted out.
+
+  // debt[a][b] = what a owes b -> one payment per pair, the net between them
+  function pairPayments(debt) {
+    const out = [], seen = new Set();
+    Object.keys(debt).forEach(a => Object.keys(debt[a]).forEach(b => {
+      const pair = [a, b].sort().join('\u0000');
+      if (seen.has(pair)) return;
+      seen.add(pair);
+      const net = round2((debt[a][b] || 0) - ((debt[b] || {})[a] || 0));
+      if (net >= 0.01) out.push({ from: a, to: b, amount: net });
+      else if (net <= -0.01) out.push({ from: b, to: a, amount: -net });
+    }));
+    return out;
+  }
+
+  function localWhoOwes(g, simp) {
+    const names = new Map([['', 'You']]);
+    const key = n => {
+      const k = n ? n.toLowerCase() : '';
+      if (n && !names.has(k)) names.set(k, canonFriend(n));
+      return k;
+    };
+    g.members.forEach(key);
+    let list;
+    if (simp) list = simp.transfers;
+    else {
+      const debt = {};
+      const add = (a, b, v) => { if (a === b || !(v > 0)) return; (debt[a] = debt[a] || {})[b] = (debt[a][b] || 0) + v; };
+      expenses.forEach(e => {
+        if (!e.split || e.split.group !== g.id) return;
+        const payer = key(e.split.paidBy || '');
+        add('', payer, e.amount);
+        Object.entries(e.split.shares || {}).forEach(([n, v]) => add(key(n), payer, Number(v) || 0));
+      });
+      // They paid you: you're the one who owes them that back now (and the other way round)
+      settlements.forEach(x => {
+        if (x.group !== g.id) return;
+        const f = key(x.friend);
+        if (x.dir === 'in') add('', f, x.amount); else add(f, '', x.amount);
+      });
+      list = pairPayments(debt);
+    }
+    // Simplified payments can involve someone no longer listed as a member
+    list.forEach(x => { if (x.from) key(x.fromName); if (x.to) key(x.toName); });
+    return { me: '', people: [...names.keys()], name: k => names.get(k) || k, list, simplified: !!simp };
+  }
+
+  function cloudWhoOwes(g, t) {
+    const list = t.transfers || pairPayments(t.debt);
+    const ids = new Set([...(t.me ? [t.me] : []), ...activeMembers(g)]);
+    list.forEach(x => { ids.add(x.from); ids.add(x.to); });
+    const people = [...ids].filter(id => g.members[id] && (!g.members[id].left || list.some(x => x.from === id || x.to === id)));
+    return { me: t.me, people, name: id => id === t.me ? 'You' : cloudMemberName(g.id, id), list, simplified: !!t.transfers };
+  }
+
+  let oweSel = null; // whose slide is showing (kept across re-renders of the same group)
+
+  function whoOwesWhomHtml({ me, people, name, list, simplified }) {
+    if (people.length < 2) return '';
+    // You first, then whoever has the most money moving, then by name
+    const moving = k => list.reduce((t, x) => t + (x.from === k || x.to === k ? x.amount : 0), 0);
+    people = [...people].sort((a, b) => (b === me) - (a === me) || moving(b) - moving(a) || name(a).localeCompare(name(b)));
+    if (!people.includes(oweSel)) oweSel = people[0];
+    const rowsOf = (items, other) => items.map(x => `<div class="owe-row"><span class="who">${escapeHtml(name(other(x)))}</span><span>${formatMoney(x.amount)}</span></div>`).join('');
+    const slides = people.map(k => {
+      const gets = list.filter(x => x.to === k).sort((a, b) => b.amount - a.amount);
+      const pays = list.filter(x => x.from === k).sort((a, b) => b.amount - a.amount);
+      const net = round2(gets.reduce((t, x) => t + x.amount, 0) - pays.reduce((t, x) => t + x.amount, 0));
+      const you = k === me;
+      const netText = settled(net) && !gets.length && !pays.length ? '<span style="color:var(--muted)">All settled up</span>'
+        : net > 0 ? `<span class="pos">${you ? 'You get back' : 'Gets back'} ${formatMoney(net)}</span>`
+        : net < 0 ? `<span class="neg">${you ? 'You owe' : 'Owes'} ${formatMoney(-net)} in total</span>`
+        : '<span style="color:var(--muted)">Even overall</span>';
+      return `
+        <div class="owe-slide" data-owe-slide="${escapeHtml(k)}">
+          <div class="owe-head"><div class="avatar">${escapeHtml(name(k).charAt(0).toUpperCase())}</div>
+            <div><div class="owe-name">${escapeHtml(name(k))}</div><div class="owe-net">${netText}</div></div></div>
+          <h4>${you ? 'Paying you' : `Paying ${escapeHtml(name(k))}`}</h4>
+          ${gets.length ? rowsOf(gets, x => x.from) : '<div class="owe-none">Nobody</div>'}
+          <h4>${you ? 'You pay' : `${escapeHtml(name(k))} pays`}</h4>
+          ${pays.length ? rowsOf(pays, x => x.to) : '<div class="owe-none">Nobody</div>'}
+        </div>`;
+    }).join('');
+    return `
+      <div class="card">
+        <div class="card-head"><h2>🔄 Who owes whom</h2>${simplified ? '<span class="simplify-tag">Simplified</span>' : ''}</div>
+        <div class="owe-jump">${people.map(k => `<button type="button" class="chip${k === oweSel ? ' on' : ''}" data-owe-jump="${escapeHtml(k)}">${escapeHtml(name(k))}</button>`).join('')}</div>
+        <div class="owe-track" id="oweTrack">${slides}</div>
+        <p class="hint">Swipe or tap a name to see who pays each person and whom they pay.</p>
+      </div>`;
+  }
+
+  function showOweSlide(k, smooth = true) {
+    const track = document.getElementById('oweTrack');
+    const slide = track && [...track.children].find(el => el.dataset.oweSlide === k);
+    if (!slide) return;
+    oweSel = k;
+    track.scrollTo({ left: slide.offsetLeft - track.offsetLeft - 4, behavior: smooth ? 'smooth' : 'auto' });
+    paintOweChips();
+  }
+
+  function paintOweChips() {
+    document.querySelectorAll('[data-owe-jump]').forEach(c => {
+      const on = c.dataset.oweJump === oweSel;
+      c.classList.toggle('on', on);
+      if (on) c.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }
+
+  // Swiping moves the highlighted name along
+  document.getElementById('splitContent').addEventListener('scroll', ev => {
+    const track = ev.target;
+    if (track.id !== 'oweTrack') return;
+    clearTimeout(track._t);
+    track._t = setTimeout(() => {
+      const x = track.scrollLeft;
+      const near = [...track.children].reduce((best, el) =>
+        Math.abs(el.offsetLeft - track.offsetLeft - 4 - x) < Math.abs(best.offsetLeft - track.offsetLeft - 4 - x) ? el : best);
+      if (near && near.dataset.oweSlide !== oweSel) { oweSel = near.dataset.oweSlide; paintOweChips(); }
+    }, 80);
+  }, true);
 
   let transferCtx = null; // { list, local | cloud, me } for the suggested payments on screen
 
