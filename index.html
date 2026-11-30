@@ -1023,6 +1023,8 @@
   .gc-controls .segmented { margin: 0; }
   .gc-chart { max-width: 260px; margin: 4px auto 8px; }
   .gc-chart .chart-center { left: 25%; width: 50%; top: 0; height: 100%; }
+  .gc-txns { margin: 4px 0 14px; padding: 12px; border-radius: 12px; background: var(--bg); }
+  .gc-txns .expense { background: var(--card); cursor: pointer; }
   .report-chart .chart-center { left: 25%; width: 50%; top: 0; height: 100%; }
   .report-head, .report-row { display: flex; align-items: center; gap: 10px; padding: 8px; font-size: 14px; }
   .report-head { padding-top: 0; padding-bottom: 4px; font-size: 12px; color: var(--muted); }
@@ -8023,7 +8025,9 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
         const k = Object.keys(e.split.shares || {}).find(n => n.toLowerCase() === key);
         amount = k ? Number(e.split.shares[k]) || 0 : 0;
       }
-      return { category: e.category, subcategory: e.subcategory || '', detail: e.detail || '', amount };
+      return { category: e.category, subcategory: e.subcategory || '', detail: e.detail || '', amount,
+        title: e.note || detailOf(e) || e.subcategory || e.category, date: e.date, createdAt: e.createdAt || 0, total: e.split.total, payer: e.split.paidBy ? canonFriend(e.split.paidBy) : 'You',
+        open: `data-gc-open="${escapeHtml(e.id)}"` };
     });
     return { people: [...names].map(([key, name]) => ({ key, name })), rows };
   }
@@ -8039,9 +8043,11 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
       const c = (uid && b.cats && b.cats[uid]) || { category: b.category, subcategory: b.subcategory, detail: b.detail };
       return { category: c.category || 'Shared', subcategory: c.subcategory || '', detail: c.detail || '' };
     };
-    const rows = key => bills.map(b => ({
+    const rows = key => [...(cloud.bills.get(g.id) || new Map())].filter(([, b]) => !b.deleted).map(([bid, b]) => ({
       ...catOf(b, key === 'all' ? null : key),
       amount: key === 'all' ? Number(b.total) || 0 : Number((b.shares || {})[key]) || 0,
+      title: b.title || 'Bill', date: b.date, createdAt: b.createdAt || 0, total: Number(b.total) || 0,
+      payer: b.paidBy === me ? 'You' : cloudMemberName(g.id, b.paidBy), open: `data-cloud-bill="${escapeHtml(bid)}"`,
     }));
     const people = ids.map(id => ({ key: id, name: id === me ? 'You' : cloudMemberName(g.id, id) }))
       .sort((a, b) => (b.key === me) - (a.key === me) || a.name.localeCompare(b.name));
@@ -8156,8 +8162,39 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
         </svg>
         <div class="chart-center"><div class="value">${formatMoney(value)}</div><div class="label">${escapeHtml(label || '')}</div><div class="pct">${escapeHtml(sub)}</div></div>
       </div>
+      ${gcState.sel ? groupCatsTxnsHtml(entries.filter(r => gcSelMatches(r, gcState.sel))) : ''}
       <div>${rows.join('')}</div>
-      <p class="hint">${gcState.who === 'all' ? 'Whole bills, by the category each was added under.' : 'Their share of each bill.'} Tap a slice or row to highlight it.${gcState.subs ? ' Subcategory % is its share of the category.' : ''}${withDetails ? ' Spent-on % is its share of the subcategory.' : ''}</p>`;
+      <p class="hint">${gcState.who === 'all' ? 'Whole bills, by the category each was added under.' : 'Their share of each bill.'} Tap a slice or row to see its bills.${gcState.subs ? ' Subcategory % is its share of the category.' : ''}${withDetails ? ' Spent-on % is its share of the subcategory.' : ''}</p>`;
+  }
+
+  // A row from the chart's data in the selected slice (same rules as the Charts tab, so Spent on only counts where it's on)
+  function gcSelMatches(r, sel) {
+    if (r.category !== sel.cat) return false;
+    if (sel.sub !== undefined && (r.subcategory || '') !== sel.sub) return false;
+    return sel.detail === undefined || detailOf(r) === sel.detail;
+  }
+
+  // The bills behind the selected slice, newest first; tap one to open it
+  function groupCatsTxnsHtml(list) {
+    const sel = gcState.sel;
+    const title = [`${iconFor(sel.cat)} ${sel.cat}`, sel.sub === undefined ? '' : sel.sub || 'Unspecified',
+      sel.detail === undefined ? '' : sel.detail || 'Unspecified'].filter(Boolean).join(' › ');
+    const whose = gcState.who === 'all' ? '' : (gcData.people.find(p => p.key === gcState.who) || {}).name;
+    list = [...list].sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
+    return `
+      <div class="gc-txns">
+        <div class="txn-head"><h2>${escapeHtml(title)}</h2><span>${list.length} bill${list.length === 1 ? '' : 's'}</span>
+          <button type="button" class="txn-close" data-gc-close aria-label="Close">✕</button></div>
+        <div class="items">${list.map(r => `
+          <div class="expense" style="${rowStyle(r.category, r.subcategory)}" ${r.open} role="button" tabindex="0">
+            <div class="icon">${escapeHtml(iconFor(r.category))}</div>
+            <div class="info">
+              <div class="title">${escapeHtml(r.title)}</div>
+              <div class="cat">${fmtDate(r.date)} · ${escapeHtml(r.payer)} paid ${formatMoney(r.total)}${whose && r.amount !== r.total ? ` · ${escapeHtml(whose === 'You' ? 'your' : whose + '’s')} share` : ''}</div>
+            </div>
+            <div class="amount">${formatMoney(r.amount)}</div>
+          </div>`).join('')}</div>
+      </div>`;
   }
 
   function repaintGroupCats() {
@@ -8167,6 +8204,11 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
 
   function handleGroupCatsClick(ev) {
     if (!ev.target.closest('#groupCats')) return false;
+    if (ev.target.closest('[data-gc-close]')) { gcState.sel = null; repaintGroupCats(); return true; }
+    const local = ev.target.closest('[data-gc-open]');
+    if (local) { openEdit(local.dataset.gcOpen); return true; }
+    const cb = ev.target.closest('[data-cloud-bill]');
+    if (cb) { if (splitNav.cloud) openCloudBill(splitNav.cloud, cb.dataset.cloudBill); return true; }
     const mode = ev.target.closest('[data-gc-mode]');
     if (mode) {
       gcState.subs = mode.dataset.gcMode === 'sub';

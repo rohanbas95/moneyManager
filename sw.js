@@ -1,7 +1,7 @@
 // Offline support: keeps a copy of the app files so it opens without internet.
 // Your expenses are NOT stored here - they live in the browser's localStorage.
 // Bump VERSION whenever you want to force every device to drop its old cached copy.
-const VERSION = 'v10';
+const VERSION = 'v11';
 const CACHE = 'money-manager-' + VERSION;
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
