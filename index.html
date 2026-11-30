@@ -1006,6 +1006,10 @@
   .report-total { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
   .report-total b { display: block; font-size: 24px; color: var(--text); font-variant-numeric: tabular-nums; }
   .report-chart { max-width: 240px; margin: 4px auto 8px; }
+  .gc-controls { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+  .gc-controls .segmented { margin: 0; }
+  .gc-chart { max-width: 260px; margin: 4px auto 8px; }
+  .gc-chart .chart-center { left: 25%; width: 50%; top: 0; height: 100%; }
   .report-chart .chart-center { left: 25%; width: 50%; top: 0; height: 100%; }
   .report-head, .report-row { display: flex; align-items: center; gap: 10px; padding: 8px; font-size: 14px; }
   .report-head { padding-top: 0; padding-bottom: 4px; font-size: 12px; color: var(--muted); }
@@ -4314,6 +4318,7 @@
       </div>
       ${simp ? transfersHtml(simp.transfers, { local: g.id }) : ''}
       ${spendingReportHtml(localGroupSpending(g))}
+      ${groupCatsHtml(localGroupCats(g))}
       <div class="card">
         <h2>Activity</h2>
         ${items.length ? `<div class="items">${items.map(it => activityRowHtml(it)).join('')}</div>
@@ -4355,6 +4360,7 @@
     if (ev.target.closest('[data-action="my-upi"]')) return editMyUpi();
     const tr = ev.target.closest('[data-transfer]');
     if (tr) return recordTransfer(Number(tr.dataset.transfer));
+    if (handleGroupCatsClick(ev)) return;
     const rep = ev.target.closest('[data-report]');
     if (rep) {
       reportSel = reportSel === rep.dataset.report ? null : rep.dataset.report;
@@ -4362,7 +4368,7 @@
     }
     if (handleCloudClick(ev)) return;
     const groupRow = ev.target.closest('[data-group]');
-    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; window.scrollTo(0, 0); return renderSplitTab(); }
+    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; gcState.who = 'all'; gcState.sel = null; window.scrollTo(0, 0); return renderSplitTab(); }
     const row = ev.target.closest('[data-friend]');
     if (row) {
       // Inside a group, tapping a member settles up within the group
@@ -5287,6 +5293,7 @@
       </div>
       ${t.transfers ? transfersHtml(t.transfers, { cloud: g.id, me: t.me }) : ''}
       ${spendingReportHtml(cloudGroupSpending(g))}
+      ${groupCatsHtml(cloudGroupCats(g))}
       <div class="card">
         <h2>Activity</h2>
         ${activity ? `<div class="items">${activity}</div>
@@ -5298,7 +5305,7 @@
   function handleCloudClick(ev) {
     const gid = splitNav.cloud;
     const row = ev.target.closest('[data-cloud-group]');
-    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
+    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
     const claim = ev.target.closest('[data-claim]');
     if (claim) { claimCloudMember(gid, claim.dataset.claim); return true; }
     const member = ev.target.closest('[data-member]');
@@ -7591,6 +7598,164 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
     center.children[1].textContent = p ? p.name : 'Total spent';
     center.children[2].textContent = p ? `${total ? (p.spent / total * 100).toFixed(0) : 0}% · paid ${formatMoney(p.paid)}` : 'tap a person';
   }
+
+  // ---- A group's spending by category, for everyone or one member ----
+  // Like the Charts tab: categories on the inner ring, subcategories on the outer one. Each person's
+  // amount is their share of each bill; "Everyone" is the whole bill.
+  const gcState = { who: 'all', subs: true, sel: null }; // sel: { cat, sub? }
+  let gcData = null; // { people: [{ key, name }], rows: (key) => [{ category, subcategory, amount }] } as last drawn
+
+  function localGroupCats(g) {
+    const bills = expenses.filter(e => e.split && e.split.group === g.id);
+    const names = new Map([['you', 'You']]);
+    g.members.forEach(m => names.set(m.toLowerCase(), canonFriend(m)));
+    bills.forEach(e => Object.keys(e.split.shares || {}).forEach(n => { if (!names.has(n.toLowerCase())) names.set(n.toLowerCase(), canonFriend(n)); }));
+    const rows = key => bills.map(e => {
+      let amount;
+      if (key === 'all') amount = e.split.total;
+      else if (key === 'you') amount = e.amount;
+      else {
+        const k = Object.keys(e.split.shares || {}).find(n => n.toLowerCase() === key);
+        amount = k ? Number(e.split.shares[k]) || 0 : 0;
+      }
+      return { category: e.category, subcategory: e.subcategory || '', amount };
+    });
+    return { people: [...names].map(([key, name]) => ({ key, name })), rows };
+  }
+
+  function cloudGroupCats(g) {
+    const me = myMemberId(g);
+    const bills = [...(cloud.bills.get(g.id) || new Map()).values()].filter(b => !b.deleted);
+    const ids = [...new Set([...(me ? [me] : []), ...activeMembers(g), ...bills.flatMap(b => Object.keys(b.shares || {}))])]
+      .filter(id => g.members[id]);
+    // Each person files a shared bill under their own category; otherwise the one it was added with
+    const catOf = (b, id) => {
+      const uid = id && g.members[id] && g.members[id].uid;
+      const c = (uid && b.cats && b.cats[uid]) || { category: b.category, subcategory: b.subcategory };
+      return { category: c.category || 'Shared', subcategory: c.subcategory || '' };
+    };
+    const rows = key => bills.map(b => ({
+      ...catOf(b, key === 'all' ? null : key),
+      amount: key === 'all' ? Number(b.total) || 0 : Number((b.shares || {})[key]) || 0,
+    }));
+    const people = ids.map(id => ({ key: id, name: id === me ? 'You' : cloudMemberName(g.id, id) }))
+      .sort((a, b) => (b.key === me) - (a.key === me) || a.name.localeCompare(b.name));
+    return { people, rows };
+  }
+
+  function groupCatsHtml(data) {
+    gcData = data;
+    if (!data.people.some(p => p.key === gcState.who)) { gcState.who = 'all'; gcState.sel = null; }
+    return `<div class="card" id="groupCats">${groupCatsInner()}</div>`;
+  }
+
+  function groupCatsInner() {
+    const entries = gcData.rows(gcState.who).filter(r => r.amount > 0);
+    const options = [['all', 'Everyone'], ...gcData.people.map(p => [p.key, p.name])]
+      .map(([k, n]) => `<option value="${escapeHtml(k)}"${k === gcState.who ? ' selected' : ''}>${escapeHtml(n)}</option>`).join('');
+    const head = `
+      <h2>🍩 Spending by category</h2>
+      <div class="gc-controls">
+        <select id="gcWho" aria-label="Whose spending">${options}</select>
+        <div class="segmented" id="gcMode">
+          <button type="button" data-gc-mode="cat" class="${gcState.subs ? '' : 'active'}">Categories</button>
+          <button type="button" data-gc-mode="sub" class="${gcState.subs ? 'active' : ''}">With subcategories</button>
+        </div>
+      </div>`;
+    if (!entries.length) {
+      gcState.sel = null;
+      return head + `<p class="hint" style="margin-top:0">${gcState.who === 'all' ? 'No bills in this group yet.' : 'Nothing spent in this group yet.'}</p>`;
+    }
+    const cats = buildChartData(entries);
+    const total = cats.reduce((t, c) => t + c.total, 0);
+    const sel = gcState.sel;
+    if (sel && !cats.some(c => c.name === sel.cat && (sel.sub === undefined || c.subs.some(x => x.sub === sel.sub)))) gcState.sel = null;
+    const on = (cat, sub) => !gcState.sel || (gcState.sel.cat === cat && (gcState.sel.sub === undefined || sub === undefined || gcState.sel.sub === sub));
+    const isSel = (cat, sub) => !!gcState.sel && gcState.sel.cat === cat && gcState.sel.sub === sub;
+
+    const TAU = Math.PI * 2, clamp = (a0, sw) => a0 + Math.min(sw, TAU - 0.0005);
+    const [i0, i1] = gcState.subs ? [62, 90] : [78, 118], [o0, o1] = [93, 122];
+    const segs = [];
+    let a = 0;
+    cats.forEach(c => {
+      const sw = c.total / total * TAU;
+      segs.push({ cat: c.name, d: arcPath(i0, i1, a, clamp(a, sw)), color: c.color, label: `${c.name}: ${formatMoney(c.total)}`, lit: on(c.name) });
+      if (gcState.subs) {
+        let sa = a;
+        c.subs.forEach(x => {
+          const ss = x.total / total * TAU;
+          segs.push({ cat: c.name, sub: x.sub, d: arcPath(o0, o1, sa, clamp(sa, ss)), color: x.color,
+            label: `${c.name} › ${x.name}: ${formatMoney(x.total)}`, lit: on(c.name, x.sub) });
+          sa += ss;
+        });
+      }
+      a += sw;
+    });
+
+    const pct = (part, whole) => (whole ? (part / whole * 100).toFixed(part / whole < 0.1 ? 1 : 0) : 0) + '%';
+    const rows = [];
+    cats.forEach(c => {
+      rows.push(`<div class="lg-row${isSel(c.name, undefined) ? ' sel' : ''}" data-gc-cat="${escapeHtml(c.name)}">
+        <span class="key" style="background:${c.color}"></span><span class="nm">${iconFor(c.name)} ${escapeHtml(c.name)}</span>
+        <span class="pc">${pct(c.total, total)}</span><span class="am">${formatMoney(c.total)}</span></div>`);
+      if (gcState.subs && c.subs.some(x => x.sub)) c.subs.forEach(x => rows.push(`
+        <div class="lg-row sub${isSel(c.name, x.sub) ? ' sel' : ''}" data-gc-cat="${escapeHtml(c.name)}" data-gc-sub="${escapeHtml(x.sub)}">
+        <span class="key" style="background:${x.color}"></span><span class="nm">${x.sub ? escapeHtml(x.name) : '<i>Unspecified</i>'}</span>
+        <span class="pc">${pct(x.total, c.total)}</span><span class="am">${formatMoney(x.total)}</span></div>`));
+    });
+
+    // Centre readout: the selection, or the total
+    let value = total, label = gcState.who === 'all' ? 'Group total' : (gcData.people.find(p => p.key === gcState.who) || {}).name, sub = 'tap a slice';
+    if (gcState.sel) {
+      const c = cats.find(x => x.name === gcState.sel.cat);
+      const sc = gcState.sel.sub !== undefined && c.subs.find(x => x.sub === gcState.sel.sub);
+      value = sc ? sc.total : c.total;
+      label = sc ? `${c.name} › ${sc.name}` : `${iconFor(c.name)} ${c.name}`;
+      sub = sc ? `${pct(sc.total, c.total)} of ${c.name}` : `${pct(c.total, total)} of total`;
+    }
+    return head + `
+      <div class="chart-wrap gc-chart">
+        <svg viewBox="0 0 ${CHART_SIZE} ${CHART_SIZE}" role="img" aria-label="Spending by category" class="${gcState.sel ? 'has-sel' : ''}">
+          ${segs.map(x => `<path class="seg${x.lit && gcState.sel ? ' sel' : ''}" d="${x.d}" fill="${x.color}" tabindex="0" role="button"
+            data-gc-cat="${escapeHtml(x.cat)}"${x.sub !== undefined ? ` data-gc-sub="${escapeHtml(x.sub)}"` : ''}
+            aria-label="${escapeHtml(x.label)}"><title>${escapeHtml(x.label)}</title></path>`).join('')}
+        </svg>
+        <div class="chart-center"><div class="value">${formatMoney(value)}</div><div class="label">${escapeHtml(label || '')}</div><div class="pct">${escapeHtml(sub)}</div></div>
+      </div>
+      <div>${rows.join('')}</div>
+      <p class="hint">${gcState.who === 'all' ? 'Whole bills, by the category each was added under.' : 'Their share of each bill.'} Tap a slice or row to highlight it.${gcState.subs ? ' Subcategory % is its share of the category.' : ''}</p>`;
+  }
+
+  function repaintGroupCats() {
+    const card = document.getElementById('groupCats');
+    if (card && gcData) card.innerHTML = groupCatsInner();
+  }
+
+  function handleGroupCatsClick(ev) {
+    if (!ev.target.closest('#groupCats')) return false;
+    const mode = ev.target.closest('[data-gc-mode]');
+    if (mode) {
+      gcState.subs = mode.dataset.gcMode === 'sub';
+      if (!gcState.subs && gcState.sel) delete gcState.sel.sub;
+      repaintGroupCats();
+      return true;
+    }
+    const hit = ev.target.closest('[data-gc-cat]');
+    if (hit) {
+      const next = { cat: hit.dataset.gcCat, ...(hit.dataset.gcSub !== undefined ? { sub: hit.dataset.gcSub } : {}) };
+      const same = gcState.sel && gcState.sel.cat === next.cat && gcState.sel.sub === next.sub;
+      gcState.sel = same ? null : next;
+      repaintGroupCats();
+    }
+    return true;
+  }
+
+  document.getElementById('splitContent').addEventListener('change', ev => {
+    if (ev.target.id !== 'gcWho') return;
+    gcState.who = ev.target.value;
+    gcState.sel = null;
+    repaintGroupCats();
+  });
 
   // ---------- Paying with UPI ----------
   // Settle up can hand over to GPay / PhonePe / any UPI app with the payee and amount filled in, using
