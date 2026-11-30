@@ -191,6 +191,15 @@
     margin: 0 4px 6px;
   }
   .items { display: flex; flex-direction: column; gap: 8px; }
+  /* Reordering a group's activity */
+  .ord-item { display: flex; align-items: center; gap: 6px; border-radius: 12px; }
+  .ord-item > .expense { flex: 1; min-width: 0; cursor: default; }
+  .ord-item.dragging { opacity: .85; box-shadow: 0 6px 18px rgba(0,0,0,.18); position: relative; z-index: 2; }
+  .drag-handle { flex: none; width: 34px; align-self: stretch; display: grid; place-items: center; font-size: 20px; color: var(--muted);
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; border-radius: 10px; background: var(--bg); }
+  .ord-item.dragging .drag-handle { cursor: grabbing; color: var(--text); }
+  .ord-bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .ord-bar .btn { flex: none; }
   /* Each row is tinted with its (sub)category colour via CSS variables set inline:
      --c: full shade, --tint / --tint-soft: gradient wash, --line: border, --icon-bg */
   .expense {
@@ -1180,7 +1189,7 @@
   </section>
 </main>
 
-<button class="fab" onclick="openAdd()">+</button>
+<button class="fab" onclick="openAddHere()">+</button>
 <button class="ai-fab note-fab" id="noteFab" onclick="openNotes()" aria-label="Notes" title="Notes">📝</button>
 <button class="ai-fab" id="aiFab" onclick="openAssistant()" aria-label="Ask the AI money assistant" title="Ask the AI assistant">✨</button>
 
@@ -3733,12 +3742,16 @@
       const g = findGroup(split.group);
       if (g) {
         data.split.group = g.id;
-        const extra = split.friends.filter(f => !g.members.some(m => m.toLowerCase() === f.toLowerCase()));
+        const extra = [...split.pool].filter(f => !g.members.some(m => m.toLowerCase() === f.toLowerCase()));
         if (extra.length) { g.members.push(...extra); saveGroups(); }
       }
     }
 
     const editing = editingId && expenses.find(x => x.id === editingId);
+    // Keep its place in the group's activity if it was dragged into order (same group only)
+    if (data.split && editing && editing.split && typeof editing.split.pos === 'number' && (editing.split.group || '') === (data.split.group || '')) {
+      data.split.pos = editing.split.pos;
+    }
     // A detail saved while tracking was on is kept if the field is hidden now, unless the category changed
     let detail = hasDetails(data.category) ? document.getElementById('detail').value
       : editing && editing.category === data.category ? editing.detail || '' : '';
@@ -3835,17 +3848,20 @@
   function newSplit() {
     // cloud / cloudBill: a shared group (and bill being edited); friends are then member ids
     // me: false = you're not one of the people it's split between (you paid for friends); items: dish-by-dish breakdown
-    return { on: false, group: '', cloud: '', cloudBill: '', friends: [], paidBy: '', mode: 'equal', custom: {}, me: true, items: null };
+    return { on: false, group: '', cloud: '', cloudBill: '', friends: [], paidBy: '', mode: 'equal', custom: {}, me: true, items: null, pool: [] };
   }
 
   function splitFromEntry(e) {
     if (!e.split) return newSplit();
     const friends = Object.keys(e.split.shares || {});
-    if (e.split.paidBy && !friends.includes(e.split.paidBy)) friends.push(e.split.paidBy);
+    // Everyone who could be in it: those in it, who paid, and the group's members
+    const g0 = findGroup(e.split.group);
+    const pool = [...friends];
+    [e.split.paidBy, ...(g0 ? g0.members : [])].forEach(f => { if (f && !pool.some(x => x.toLowerCase() === f.toLowerCase())) pool.push(f); });
     const custom = { '': String(e.amount) };
     friends.forEach(f => { custom[f] = String((e.split.shares || {})[f] || 0); });
     return { on: true, group: findGroup(e.split.group) ? e.split.group : '', friends, paidBy: e.split.paidBy || '', mode: e.split.mode || 'equal', custom,
-      me: e.split.me !== false, items: e.split.items ? JSON.parse(JSON.stringify(e.split.items)) : null };
+      me: e.split.me !== false, items: e.split.items ? JSON.parse(JSON.stringify(e.split.items)) : null, pool };
   }
 
   // Friends on an entry (for search)
@@ -3908,7 +3924,7 @@
   function computeSplit() {
     const total = evalAmount(amountInput.value);
     const out = { total, mine: 0, shares: {}, error: '' };
-    if (!split.friends.length) { out.error = 'Add at least one friend to split with.'; return out; }
+    if (!split.friends.length) { out.error = split.pool.length ? 'Tap the friends this was for.' : 'Add at least one friend to split with.'; return out; }
     if (!(total > 0)) { out.error = 'Enter the total bill above.'; return out; }
     if (split.mode === 'equal') {
       // Everyone in the split gets an even share; any odd paisa stays with you (or the first friend if you're out)
@@ -3927,7 +3943,7 @@
       if (left > 0) out.error = `${formatMoney(left)} of the bill isn't assigned yet.`;
       if (left < 0) out.error = `Shares add up to ${formatMoney(-left)} more than the bill.`;
     }
-    if (!out.error && !split.me && split.paidBy) out.error = "If you're not in the split, you must be the one who paid.";
+    if (!out.error && !split.me && split.paidBy && !split.group && !split.cloud) out.error = "If you're not in the split and a friend paid, it's between them. Pick a group to record it there.";
     // A shared group's bill can leave you out (nothing goes into your expenses then)
     if (!out.error && split.me && !(out.mine > 0) && !split.cloud) out.error = 'Your share must be more than ₹0. If you only paid for friends, untick yourself under "With".';
     return out;
@@ -3948,17 +3964,14 @@
       groupSel.innerHTML = groupOptions(split.cloud ? 'cloud:' + split.cloud : split.group, !split.cloudBill, true);
       groupSel.value = split.cloud ? 'cloud:' + split.cloud : split.group;
       groupSel.disabled = !!split.cloudBill; // a shared bill stays in its group
-      // In a shared group, people come from the group: left-out members can be tapped back in
-      const g = split.cloud && cloud.groups.get(split.cloud);
-      const leftOut = g ? activeMembers(g).filter(id => id !== myMemberId(g) && !split.friends.includes(id)) : [];
-      document.getElementById('splitFriends').innerHTML =
-        (split.me ? `<span class="chip">You<button type="button" data-toggle-me aria-label="Leave yourself out of this split">✕</button></span>`
-          : `<button type="button" class="chip off" data-toggle-me>+ You</button>`) + split.friends.map((f, i) =>
-        `<span class="chip">${escapeHtml(splitName(f))}<button type="button" data-remove="${i}" aria-label="Remove ${escapeHtml(splitName(f))}">✕</button></span>`).join('') +
-        leftOut.map(id => `<button type="button" class="chip off" data-include="${escapeHtml(id)}">+ ${escapeHtml(splitName(id))}</button>`).join('');
+      // Everyone who could be in it, highlighted when they are (tap to pick or drop them)
+      const pick = (attr, label, on) => `<button type="button" class="chip scan-who${on ? ' on' : ''}" ${attr} aria-pressed="${on}">${escapeHtml(label)}</button>`;
+      document.getElementById('splitFriends').innerHTML = pick('data-toggle-me', 'You', split.me) +
+        split.pool.map(f => pick(`data-toggle="${escapeHtml(f)}"`, splitName(f), split.friends.includes(f))).join('');
       document.getElementById('splitAddRow').hidden = !!split.cloud;
+      // Whoever paid needn't have had any of it, so everyone is listed here
       document.getElementById('splitPaidBy').innerHTML = '<option value="">You</option>' +
-        split.friends.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(splitName(f))}</option>`).join('');
+        split.pool.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(splitName(f))}</option>`).join('');
       document.getElementById('splitPaidBy').value = split.paidBy;
       document.querySelectorAll('#splitMode button').forEach(b => b.classList.toggle('active', b.dataset.mode === split.mode));
     }
@@ -4005,7 +4018,10 @@
     const input = document.getElementById('splitFriendInput');
     const name = canonFriend(input.value);
     input.value = '';
-    if (!name || split.friends.some(f => f.toLowerCase() === name.toLowerCase())) return;
+    if (!name) return;
+    const known = split.pool.find(f => f.toLowerCase() === name.toLowerCase());
+    if (known) { if (!split.friends.includes(known)) split.friends.push(known); return renderSplit(); }
+    split.pool.push(name);
     split.friends.push(name);
     renderSplit();
   }
@@ -4032,17 +4048,18 @@
       split.items = null; // the dish breakdown no longer matches
       return renderSplit();
     }
-    const inc = ev.target.closest('[data-include]');
-    if (inc) {
-      split.friends.push(inc.dataset.include);
-      return renderSplit();
-    }
-    const b = ev.target.closest('[data-remove]');
+    const b = ev.target.closest('[data-toggle]');
     if (!b) return;
-    const [gone] = split.friends.splice(Number(b.dataset.remove), 1);
-    if (split.paidBy === gone) split.paidBy = '';
-    delete split.custom[gone];
-    split.items = null;
+    const f = b.dataset.toggle;
+    if (split.friends.includes(f)) {
+      split.friends = split.friends.filter(x => x !== f);
+      delete split.custom[f];
+    } else {
+      // Keep the pool's order
+      split.friends = split.pool.filter(x => x === f || split.friends.includes(x));
+      if (split.mode === 'custom') split.custom[f] = split.custom[f] || '0';
+    }
+    split.items = null; // the dish breakdown no longer matches
     renderSplit();
   });
   document.getElementById('splitPaidBy').addEventListener('change', ev => { split.paidBy = ev.target.value; renderSplit(false); });
@@ -4053,7 +4070,8 @@
     split.group = g ? g.id : '';
     if (g) {
       split.friends = [...g.members];
-      if (split.paidBy && !split.friends.includes(split.paidBy)) split.paidBy = '';
+      split.pool = [...g.members];
+      if (split.paidBy && !split.pool.includes(split.paidBy)) split.paidBy = '';
     }
   }
 
@@ -4063,13 +4081,13 @@
       applyCloudGroup(id.slice(6));
       return renderSplit();
     }
-    if (split.cloud) Object.assign(split, { cloud: '', friends: [], paidBy: '', custom: {} }); // member ids mean nothing here
+    if (split.cloud) Object.assign(split, { cloud: '', friends: [], pool: [], paidBy: '', custom: {} }); // member ids mean nothing here
     if (id === ADD_NEW) {
       const name = await askText('New group', { text: 'The friends added to this bill become its members.', placeholder: 'e.g. Goa trip', ok: 'Create' }) || '';
       id = '';
       if (name && groupNamed(name)) id = groupNamed(name).id; // already exists: just pick it
       else if (name) {
-        const g = { id: newId(), name, members: [...split.friends], createdAt: Date.now() };
+        const g = { id: newId(), name, members: [...split.pool], createdAt: Date.now() };
         groups.push(g);
         saveGroups();
         id = g.id;
@@ -4313,7 +4331,7 @@
     settlements.forEach(x => {
       if (x.group === g.id) items.push({ kind: 'settle', x, effect: x.dir === 'in' ? -x.amount : x.amount });
     });
-    items.sort(byNewest);
+    items.sort(activitySort(byNewest, it => (it.kind === 'settle' ? it.x.pos : it.e.split.pos)));
     el.innerHTML = `
       <div class="card">
         <div class="friend-head">
@@ -4337,12 +4355,134 @@
       ${spendingReportHtml(localGroupSpending(g))}
       ${groupCatsHtml(localGroupCats(g))}
       <div class="card">
-        <h2>Activity</h2>
-        ${items.length ? `<div class="items">${items.map(it => activityRowHtml(it)).join('')}</div>
-          <p class="hint">+ means friends owe you more, − means you owe more (or got paid back).</p>`
-          : '<p class="hint" style="margin-top:0">No bills in this group yet.</p>'}
+        ${activityCardBody('local:' + g.id, items.map(it => ({ key: (it.kind === 'settle' ? 's:' + it.x.id : 'e:' + it.e.id), html: activityRowHtml(it) })),
+          '+ means friends owe you more, − means you owe more (or got paid back).', 'No bills in this group yet.')}
       </div>`;
   }
+
+  // ---- Reordering a group's activity ----
+  // Bills and payments are listed newest first by date; dragging sets the order by hand instead (pos on
+  // each one: entry.split.pos / settlement.pos here, bill.pos / payment.pos in a shared group). Anything
+  // added after that, with no pos yet, shows on top until it's dragged into place. Dates don't change.
+  let reorder = null; // { scope: 'local:<gid>' | 'cloud:<gid>', keys: [key] } while reordering
+
+  function activitySort(byDate, posOf) {
+    return (a, b) => {
+      const pa = posOf(a), pb = posOf(b);
+      const ha = typeof pa === 'number', hb = typeof pb === 'number';
+      if (ha !== hb) return ha ? 1 : -1; // not placed yet: on top
+      return ha ? pa - pb : byDate(a, b);
+    };
+  }
+
+  function activityCardBody(scope, rows, hint, empty) {
+    const on = reorder && reorder.scope === scope;
+    if (!rows.length) return `<h2>Activity</h2><p class="hint" style="margin-top:0">${empty}</p>`;
+    if (!on) return `
+      <div class="card-head"><h2>Activity</h2>${rows.length > 1 ? '<button type="button" class="link-btn" data-action="reorder-start">↕ Reorder</button>' : ''}</div>
+      <div class="items">${rows.map(r => r.html).join('')}</div>
+      <p class="hint">${hint}</p>`;
+    // Keep the order dragged so far if the list refreshes meanwhile; anything new goes on top
+    const byKey = new Map(rows.map(r => [r.key, r]));
+    const known = reorder.keys.filter(k => byKey.has(k));
+    reorder.keys = [...rows.map(r => r.key).filter(k => !known.includes(k)), ...known];
+    return `
+      <div class="card-head"><h2>Activity</h2></div>
+      <div class="ord-bar">
+        <button type="button" class="btn primary small" data-action="reorder-done">Done</button>
+        <button type="button" class="btn secondary small" data-action="reorder-cancel">Cancel</button>
+        <button type="button" class="link-btn" data-action="reorder-bydate" style="margin-left:auto">Sort by date</button>
+      </div>
+      <div class="items" id="ordList">${reorder.keys.map(k => `
+        <div class="ord-item" data-ord="${escapeHtml(k)}"><span class="drag-handle" aria-label="Drag to move">≡</span>${byKey.get(k).html}</div>`).join('')}</div>
+      <p class="hint">Drag ≡ to put things in the order they happened. Dates stay as they are.</p>`;
+  }
+
+  function reorderScope() {
+    return splitNav.cloud ? 'cloud:' + splitNav.cloud : splitNav.group ? 'local:' + splitNav.group : null;
+  }
+
+  function saveReorder(keys, byDate) {
+    const [kind, gid] = reorder.scope.split(/:(.*)/s);
+    reorder = null;
+    if (kind === 'local') {
+      keys.forEach((k, i) => {
+        const id = k.slice(2), pos = byDate ? undefined : i;
+        const item = k[0] === 'e' ? (expenses.find(e => e.id === id) || {}).split : settlements.find(x => x.id === id);
+        if (!item) return;
+        if (pos === undefined) delete item.pos; else item.pos = pos;
+      });
+      saveExpenses();
+      saveSettlements();
+      render();
+    } else {
+      const { doc, writeBatch, deleteField } = cloud.fb;
+      if (!cloud.user || !cloud.groups.get(gid)) { render(); return showMessage("Not connected to shared groups. Check you're online and signed in."); }
+      const batch = writeBatch(cloud.db);
+      let n = 0;
+      keys.forEach((k, i) => {
+        const id = k.slice(2), coll = k[0] === 'b' ? 'bills' : 'payments';
+        const cur = ((k[0] === 'b' ? cloud.bills : cloud.payments).get(gid) || new Map()).get(id);
+        if (!cur || (byDate ? cur.pos === undefined : cur.pos === i)) return;
+        batch.update(doc(cloud.db, 'groups', gid, coll, id), { pos: byDate ? deleteField() : i });
+        n++;
+      });
+      if (n) cloudWrite(batch.commit());
+      render();
+    }
+    toast(byDate ? 'Sorted by date' : 'Order saved');
+  }
+
+  function handleReorderClick(ev) {
+    const a = ev.target.closest('[data-action^="reorder-"]');
+    if (a) {
+      const act = a.dataset.action;
+      if (act === 'reorder-start') { reorder = { scope: reorderScope(), keys: [] }; renderSplitTab(); }
+      else if (act === 'reorder-cancel') { reorder = null; renderSplitTab(); }
+      else if (act === 'reorder-done') saveReorder([...document.querySelectorAll('#ordList [data-ord]')].map(el => el.dataset.ord), false);
+      else if (act === 'reorder-bydate') saveReorder([...document.querySelectorAll('#ordList [data-ord]')].map(el => el.dataset.ord), true);
+      return true;
+    }
+    // While reordering, rows don't open
+    if (reorder && ev.target.closest('#ordList')) { ev.stopPropagation(); ev.preventDefault(); return true; }
+    return false;
+  }
+
+  // Drag by the handle (mouse or touch): the row moves past whichever neighbour the pointer crosses
+  document.getElementById('splitContent').addEventListener('pointerdown', ev => {
+    const handle = ev.target.closest('.drag-handle');
+    if (!handle || !reorder) return;
+    const item = handle.closest('.ord-item'), list = item.parentElement;
+    ev.preventDefault();
+    handle.setPointerCapture(ev.pointerId);
+    item.classList.add('dragging');
+    const move = e => {
+      const y = e.clientY;
+      for (const other of list.children) {
+        if (other === item) continue;
+        const r = other.getBoundingClientRect(), mid = r.top + r.height / 2;
+        const before = item.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_PRECEDING;
+        if (before && y < mid) { list.insertBefore(item, other); break; }
+        if (!before && y > mid && other.nextSibling !== item) { list.insertBefore(item, other.nextSibling); }
+      }
+      // Near the screen edge while dragging: scroll along
+      if (y < 60) window.scrollBy(0, -12); else if (y > innerHeight - 60) window.scrollBy(0, 12);
+    };
+    const up = () => {
+      item.classList.remove('dragging');
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      if (reorder) reorder.keys = [...list.querySelectorAll('[data-ord]')].map(el => el.dataset.ord);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  });
+  // Rows open their bill on click; while reordering that's switched off (capture: before the row's own handler)
+  document.getElementById('splitContent').addEventListener('click', ev => {
+    if (reorder && ev.target.closest('#ordList')) { ev.stopPropagation(); ev.preventDefault(); }
+  }, true);
 
   function renderFriendView(el, f) {
     const t = balanceText(f);
@@ -4366,6 +4506,14 @@
   }
 
   // Add expense from a group: split already on, with the group's members
+  // The + button: inside a group in the Split tab, a bill for that group; anywhere else, a plain entry
+  function openAddHere() {
+    if (ui.tab === 'split' && splitNav.cloud && cloud.groups.get(splitNav.cloud)) return openAddForCloud(splitNav.cloud);
+    if (ui.tab === 'split' && splitNav.group && findGroup(splitNav.group)) return openAddForGroup(splitNav.group);
+    openAdd();
+  }
+  window.openAddHere = openAddHere;
+
   function openAddForGroup(id) {
     openAdd();
     split.on = true;
@@ -4377,6 +4525,7 @@
     if (ev.target.closest('[data-action="my-upi"]')) return editMyUpi();
     const tr = ev.target.closest('[data-transfer]');
     if (tr) return recordTransfer(Number(tr.dataset.transfer));
+    if (handleReorderClick(ev)) return;
     if (handleGroupCatsClick(ev)) return;
     const jump = ev.target.closest('[data-owe-jump]');
     if (jump) return showOweSlide(jump.dataset.oweJump);
@@ -4387,7 +4536,7 @@
     }
     if (handleCloudClick(ev)) return;
     const groupRow = ev.target.closest('[data-group]');
-    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; window.scrollTo(0, 0); return renderSplitTab(); }
+    if (groupRow) { splitNav = { group: groupRow.dataset.group, friend: null }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; reorder = null; window.scrollTo(0, 0); return renderSplitTab(); }
     const row = ev.target.closest('[data-friend]');
     if (row) {
       // Inside a group, tapping a member settles up within the group
@@ -5183,7 +5332,7 @@
       items.push({ kind: 'pay', id, p, date: p.date, createdAt: p.createdAt || 0,
         effect: p.from === me ? Number(p.amount) : p.to === me ? -Number(p.amount) : 0 });
     });
-    items.sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
+    items.sort(activitySort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt, it => (it.kind === 'pay' ? it.p.pos : it.b.pos)));
     const ids = new Set(activeMembers(g));
     Object.keys(debt).forEach(a => { ids.add(a); Object.keys(debt[a]).forEach(b => ids.add(b)); });
     ids.delete(me);
@@ -5253,7 +5402,8 @@
       <div class="claim-box">Were you already added as one of these? Tap your name to take over its bills.
         <div class="chips">${unclaimed.map(id => `<button class="chip" data-claim="${escapeHtml(id)}">${escapeHtml(g.members[id].name)}</button>`).join('')}</div>
       </div>` : '';
-    const activity = t.items.map(it => {
+    const activity = t.items.map(it => ({ key: (it.kind === 'pay' ? 'p:' : 'b:') + it.id, html: cloudActivityRow(it) }));
+    function cloudActivityRow(it) {
       const amt = settled(it.effect) ? '<div class="amount" style="color:var(--muted)">—</div>'
         : `<div class="amount ${it.effect > 0 ? 'pos' : 'neg'}">${it.effect > 0 ? '+' : '−'}${formatMoney(Math.abs(it.effect))}</div>`;
       if (it.kind === 'pay') {
@@ -5280,7 +5430,7 @@
             <div class="cat">${fmtDate(b.date)} · ${who}</div>
           </div>${amt}
         </div>`;
-    }).join('');
+    }
     el.innerHTML = `
       <div class="card">
         <div class="friend-head">
@@ -5315,17 +5465,15 @@
       ${spendingReportHtml(cloudGroupSpending(g))}
       ${groupCatsHtml(cloudGroupCats(g))}
       <div class="card">
-        <h2>Activity</h2>
-        ${activity ? `<div class="items">${activity}</div>
-          <p class="hint">+ means friends owe you more, − means you owe more (or got paid back). Changes show up for everyone.</p>`
-          : '<p class="hint" style="margin-top:0">No bills yet. Anyone in the group can add one.</p>'}
+        ${activityCardBody('cloud:' + g.id, activity,
+          '+ means friends owe you more, − means you owe more (or got paid back). Changes show up for everyone.', 'No bills yet. Anyone in the group can add one.')}
       </div>`;
   }
 
   function handleCloudClick(ev) {
     const gid = splitNav.cloud;
     const row = ev.target.closest('[data-cloud-group]');
-    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
+    if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; reorder = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
     const claim = ev.target.closest('[data-claim]');
     if (claim) { claimCloudMember(gid, claim.dataset.claim); return true; }
     const member = ev.target.closest('[data-member]');
@@ -5505,7 +5653,8 @@
     const g = cloud.groups.get(gid);
     if (!g) return;
     const me = myMemberId(g);
-    Object.assign(split, { group: '', cloud: gid, friends: activeMembers(g).filter(id => id !== me), paidBy: '', custom: {} });
+    const all = activeMembers(g).filter(id => id !== me);
+    Object.assign(split, { group: '', cloud: gid, friends: [...all], pool: [...all], paidBy: '', custom: {} });
   }
 
   function openAddForCloud(gid) {
@@ -5522,13 +5671,14 @@
     const me = myMemberId(g);
     const shares = b.shares || {};
     const friends = Object.keys(shares).filter(id => id !== me);
-    if (b.paidBy !== me && !friends.includes(b.paidBy)) friends.push(b.paidBy);
+    const pool = [...friends];
+    [b.paidBy, ...activeMembers(g)].forEach(id => { if (id && id !== me && !pool.includes(id)) pool.push(id); });
     const custom = { '': String(Number(shares[me]) || 0) };
     friends.forEach(id => { custom[id] = String(Number(shares[id]) || 0); });
     editingId = sharedEntryId(gid, bid);
     const items = b.items ? { ...b.items, items: (b.items.items || []).map(x => ({ ...x, who: (x.who || []).map(k => k === me ? '' : k) })), charges: b.items.charges || [] } : null;
     split = { on: true, group: '', cloud: gid, cloudBill: bid, friends, paidBy: b.paidBy === me ? '' : b.paidBy, mode: b.mode || 'custom', custom,
-      me: (Number(shares[me]) || 0) > 0, items };
+      me: (Number(shares[me]) || 0) > 0, items, pool };
     document.getElementById('expenseForm').reset();
     amountInput.value = b.total;
     updateCalc();
@@ -8823,7 +8973,8 @@ If the photo is not a bill or receipt, set "readable" to false.`;
   document.getElementById('scanUse').addEventListener('click', () => {
     const { out, total } = scanShares();
     const friends = scan.people.filter(p => p.key).map(p => p.key);
-    friends.forEach(f => { if (!split.friends.includes(f)) split.friends.push(f); });
+    friends.forEach(f => { if (!split.pool.includes(f)) split.pool.push(f); });
+    split.friends = split.pool.filter(f => friends.includes(f));
     split.on = true;
     split.me = scan.people.some(p => !p.key);
     split.mode = 'custom';
