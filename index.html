@@ -8265,7 +8265,10 @@ If the photo is not a bill or receipt, set "readable" to false.`;
   }
 
   function scanError(err) {
-    const msg = String((err && err.message) || err);
+    // The SDK keeps Google's response body (the actual reason) apart from the message
+    let extra = '';
+    try { extra = err && err.customErrorData ? ' ' + JSON.stringify(err.customErrorData.errorDetails || err.customErrorData) : ''; } catch {}
+    const msg = String((err && err.message) || err) + extra;
     if (/api-not-enabled|not been used|disabled|AI Logic/i.test(msg)) return 'Bill scanning isn\'t switched on for this app yet (Firebase console → AI Logic → Get started).';
     if (/401|unauthenticated|invalid authentication/i.test(msg)) return 'Firebase rejected the request (401). Usually the app\'s API key can\'t call the AI service: in Google Cloud → APIs &amp; Services → Credentials, open the Browser key and make sure "Firebase AI Logic API" and "Firebase Installations API" are allowed (or restrictions are off), and that "Firebase AI Logic" is switched on in the Firebase console. If you\'re signed in for shared groups, signing out and in again also refreshes the token. Details: ' + escapeHtml(msg.slice(0, 160));
     if (/timeout|timed out|aborted/i.test(msg)) return 'Gemini didn\'t answer in time. If you recently changed API key restrictions in Google Cloud, check the "Gemini Developer API key" has no website restriction and the browser key allows "Firebase AI Logic API". Otherwise try again.';
