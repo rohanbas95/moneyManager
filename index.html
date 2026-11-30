@@ -7602,7 +7602,7 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
   // ---- A group's spending by category, for everyone or one member ----
   // Like the Charts tab: categories on the inner ring, subcategories on the outer one. Each person's
   // amount is their share of each bill; "Everyone" is the whole bill.
-  const gcState = { who: 'all', subs: true, sel: null }; // sel: { cat, sub? }
+  const gcState = { who: 'all', subs: true, sel: null }; // sel: { cat, sub?, detail? }
   let gcData = null; // { people: [{ key, name }], rows: (key) => [{ category, subcategory, amount }] } as last drawn
 
   function localGroupCats(g) {
@@ -7618,7 +7618,7 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
         const k = Object.keys(e.split.shares || {}).find(n => n.toLowerCase() === key);
         amount = k ? Number(e.split.shares[k]) || 0 : 0;
       }
-      return { category: e.category, subcategory: e.subcategory || '', amount };
+      return { category: e.category, subcategory: e.subcategory || '', detail: e.detail || '', amount };
     });
     return { people: [...names].map(([key, name]) => ({ key, name })), rows };
   }
@@ -7631,8 +7631,8 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
     // Each person files a shared bill under their own category; otherwise the one it was added with
     const catOf = (b, id) => {
       const uid = id && g.members[id] && g.members[id].uid;
-      const c = (uid && b.cats && b.cats[uid]) || { category: b.category, subcategory: b.subcategory };
-      return { category: c.category || 'Shared', subcategory: c.subcategory || '' };
+      const c = (uid && b.cats && b.cats[uid]) || { category: b.category, subcategory: b.subcategory, detail: b.detail };
+      return { category: c.category || 'Shared', subcategory: c.subcategory || '', detail: c.detail || '' };
     };
     const rows = key => bills.map(b => ({
       ...catOf(b, key === 'all' ? null : key),
@@ -7669,12 +7669,30 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
     const cats = buildChartData(entries);
     const total = cats.reduce((t, c) => t + c.total, 0);
     const sel = gcState.sel;
-    if (sel && !cats.some(c => c.name === sel.cat && (sel.sub === undefined || c.subs.some(x => x.sub === sel.sub)))) gcState.sel = null;
-    const on = (cat, sub) => !gcState.sel || (gcState.sel.cat === cat && (gcState.sel.sub === undefined || sub === undefined || gcState.sel.sub === sub));
-    const isSel = (cat, sub) => !!gcState.sel && gcState.sel.cat === cat && gcState.sel.sub === sub;
+    const findSel = x => {
+      const c = cats.find(k => k.name === x.cat);
+      const sc = c && x.sub !== undefined ? c.subs.find(k => k.sub === x.sub) : null;
+      const dc = sc && x.detail !== undefined ? sc.details.find(k => k.detail === x.detail) : null;
+      return { c, sc, dc, ok: !!c && (x.sub === undefined || !!sc) && (x.detail === undefined || !!dc) };
+    };
+    if (sel && !findSel(sel).ok) gcState.sel = null;
+    // A slice stays lit when it's the selection, inside it, or contains it
+    const on = (cat, sub, detail) => {
+      const x = gcState.sel;
+      if (!x) return true;
+      if (x.cat !== cat) return false;
+      if (x.sub === undefined || sub === undefined) return true;
+      if (x.sub !== sub) return false;
+      return x.detail === undefined || detail === undefined || x.detail === detail;
+    };
+    const isSel = (cat, sub, detail) => !!gcState.sel && gcState.sel.cat === cat && gcState.sel.sub === sub && gcState.sel.detail === detail;
 
     const TAU = Math.PI * 2, clamp = (a0, sw) => a0 + Math.min(sw, TAU - 0.0005);
-    const [i0, i1] = gcState.subs ? [62, 90] : [78, 118], [o0, o1] = [93, 122];
+    // Same rings as the Charts tab: a third one for what the money was spent on, when any category here tracks it
+    const withDetails = gcState.subs && cats.some(c => c.subs.some(x => x.details.length));
+    const [i0, i1] = !gcState.subs ? [78, 118] : withDetails ? [54, 78] : [62, 90];
+    const [o0, o1] = withDetails ? [81, 104] : [93, 122];
+    const [d0, d1] = [107, 126];
     const segs = [];
     let a = 0;
     cats.forEach(c => {
@@ -7686,6 +7704,13 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
           const ss = x.total / total * TAU;
           segs.push({ cat: c.name, sub: x.sub, d: arcPath(o0, o1, sa, clamp(sa, ss)), color: x.color,
             label: `${c.name} › ${x.name}: ${formatMoney(x.total)}`, lit: on(c.name, x.sub) });
+          let da = sa;
+          if (withDetails) x.details.forEach(dt => {
+            const ds = dt.total / total * TAU;
+            segs.push({ cat: c.name, sub: x.sub, detail: dt.detail, d: arcPath(d0, d1, da, clamp(da, ds)), color: dt.color,
+              label: `${c.name} › ${x.name} › ${dt.name}: ${formatMoney(dt.total)}`, lit: on(c.name, x.sub, dt.detail) });
+            da += ds;
+          });
           sa += ss;
         });
       }
@@ -7698,32 +7723,36 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
       rows.push(`<div class="lg-row${isSel(c.name, undefined) ? ' sel' : ''}" data-gc-cat="${escapeHtml(c.name)}">
         <span class="key" style="background:${c.color}"></span><span class="nm">${iconFor(c.name)} ${escapeHtml(c.name)}</span>
         <span class="pc">${pct(c.total, total)}</span><span class="am">${formatMoney(c.total)}</span></div>`);
-      if (gcState.subs && c.subs.some(x => x.sub)) c.subs.forEach(x => rows.push(`
+      if (gcState.subs && c.subs.some(x => x.sub || x.details.length)) c.subs.forEach(x => rows.push(`
         <div class="lg-row sub${isSel(c.name, x.sub) ? ' sel' : ''}" data-gc-cat="${escapeHtml(c.name)}" data-gc-sub="${escapeHtml(x.sub)}">
         <span class="key" style="background:${x.color}"></span><span class="nm">${x.sub ? escapeHtml(x.name) : '<i>Unspecified</i>'}</span>
-        <span class="pc">${pct(x.total, c.total)}</span><span class="am">${formatMoney(x.total)}</span></div>`));
+        <span class="pc">${pct(x.total, c.total)}</span><span class="am">${formatMoney(x.total)}</span></div>` +
+        x.details.map(dt => `
+        <div class="lg-row detail${isSel(c.name, x.sub, dt.detail) ? ' sel' : ''}" data-gc-cat="${escapeHtml(c.name)}" data-gc-sub="${escapeHtml(x.sub)}" data-gc-detail="${escapeHtml(dt.detail)}">
+        <span class="key" style="background:${dt.color}"></span><span class="nm">${dt.detail ? escapeHtml(dt.name) : '<i>Unspecified</i>'}</span>
+        <span class="pc">${pct(dt.total, x.total)}</span><span class="am">${formatMoney(dt.total)}</span></div>`).join('')));
     });
 
     // Centre readout: the selection, or the total
     let value = total, label = gcState.who === 'all' ? 'Group total' : (gcData.people.find(p => p.key === gcState.who) || {}).name, sub = 'tap a slice';
     if (gcState.sel) {
-      const c = cats.find(x => x.name === gcState.sel.cat);
-      const sc = gcState.sel.sub !== undefined && c.subs.find(x => x.sub === gcState.sel.sub);
-      value = sc ? sc.total : c.total;
-      label = sc ? `${c.name} › ${sc.name}` : `${iconFor(c.name)} ${c.name}`;
-      sub = sc ? `${pct(sc.total, c.total)} of ${c.name}` : `${pct(c.total, total)} of total`;
+      const { c, sc, dc } = findSel(gcState.sel);
+      value = dc ? dc.total : sc ? sc.total : c.total;
+      label = dc ? `${sc.name} › ${dc.name}` : sc ? `${c.name} › ${sc.name}` : `${iconFor(c.name)} ${c.name}`;
+      sub = dc ? `${pct(dc.total, sc.total)} of ${sc.name} · ${pct(dc.total, c.total)} of ${c.name}`
+        : sc ? `${pct(sc.total, c.total)} of ${c.name}` : `${pct(c.total, total)} of total`;
     }
     return head + `
       <div class="chart-wrap gc-chart">
         <svg viewBox="0 0 ${CHART_SIZE} ${CHART_SIZE}" role="img" aria-label="Spending by category" class="${gcState.sel ? 'has-sel' : ''}">
           ${segs.map(x => `<path class="seg${x.lit && gcState.sel ? ' sel' : ''}" d="${x.d}" fill="${x.color}" tabindex="0" role="button"
-            data-gc-cat="${escapeHtml(x.cat)}"${x.sub !== undefined ? ` data-gc-sub="${escapeHtml(x.sub)}"` : ''}
+            data-gc-cat="${escapeHtml(x.cat)}"${x.sub !== undefined ? ` data-gc-sub="${escapeHtml(x.sub)}"` : ''}${x.detail !== undefined ? ` data-gc-detail="${escapeHtml(x.detail)}"` : ''}
             aria-label="${escapeHtml(x.label)}"><title>${escapeHtml(x.label)}</title></path>`).join('')}
         </svg>
         <div class="chart-center"><div class="value">${formatMoney(value)}</div><div class="label">${escapeHtml(label || '')}</div><div class="pct">${escapeHtml(sub)}</div></div>
       </div>
       <div>${rows.join('')}</div>
-      <p class="hint">${gcState.who === 'all' ? 'Whole bills, by the category each was added under.' : 'Their share of each bill.'} Tap a slice or row to highlight it.${gcState.subs ? ' Subcategory % is its share of the category.' : ''}</p>`;
+      <p class="hint">${gcState.who === 'all' ? 'Whole bills, by the category each was added under.' : 'Their share of each bill.'} Tap a slice or row to highlight it.${gcState.subs ? ' Subcategory % is its share of the category.' : ''}${withDetails ? ' Spent-on % is its share of the subcategory.' : ''}</p>`;
   }
 
   function repaintGroupCats() {
@@ -7736,14 +7765,15 @@ You are not a licensed adviser: for big or irreversible decisions suggest checki
     const mode = ev.target.closest('[data-gc-mode]');
     if (mode) {
       gcState.subs = mode.dataset.gcMode === 'sub';
-      if (!gcState.subs && gcState.sel) delete gcState.sel.sub;
+      if (!gcState.subs && gcState.sel) { delete gcState.sel.sub; delete gcState.sel.detail; }
       repaintGroupCats();
       return true;
     }
     const hit = ev.target.closest('[data-gc-cat]');
     if (hit) {
-      const next = { cat: hit.dataset.gcCat, ...(hit.dataset.gcSub !== undefined ? { sub: hit.dataset.gcSub } : {}) };
-      const same = gcState.sel && gcState.sel.cat === next.cat && gcState.sel.sub === next.sub;
+      const next = { cat: hit.dataset.gcCat, ...(hit.dataset.gcSub !== undefined ? { sub: hit.dataset.gcSub } : {}),
+        ...(hit.dataset.gcDetail !== undefined ? { detail: hit.dataset.gcDetail } : {}) };
+      const same = gcState.sel && gcState.sel.cat === next.cat && gcState.sel.sub === next.sub && gcState.sel.detail === next.detail;
       gcState.sel = same ? null : next;
       repaintGroupCats();
     }
