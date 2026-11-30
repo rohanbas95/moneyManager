@@ -1005,6 +1005,10 @@
   .claim-box { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--bg); font-size: 14px; }
   .claim-box .chips { margin: 8px 0 0; }
   .claim-box .chip { cursor: pointer; padding: 6px 14px; background: var(--card); }
+  .match-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+  .match-row .nm { flex: 0 1 35%; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .match-row .arrow { color: var(--muted); }
+  .match-row select { flex: 1; min-width: 0; margin: 0; }
   .upi-box { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--bg); }
   .upi-box label { margin-top: 0; }
   .upi-box input { background: var(--card); }
@@ -5397,12 +5401,24 @@
     const t = cloudGroupState(g);
     const name = id => cloudMemberName(g.id, id);
     // Joined from an invite while friends had already added you by name: offer to take over that name
-    const unclaimed = activeMembers(g).filter(id => !g.members[id].uid);
-    const fresh = t.me === cloud.user.uid && g.createdBy !== cloud.user.uid &&
-      !t.items.some(it => it.kind === 'bill' ? (it.b.paidBy === t.me || (it.b.shares || {})[t.me]) : (it.p.from === t.me || it.p.to === t.me));
-    const claim = fresh && unclaimed.length ? `
-      <div class="claim-box">Were you already added as one of these? Tap your name to take over its bills.
-        <div class="chips">${unclaimed.map(id => `<button class="chip" data-claim="${escapeHtml(id)}">${escapeHtml(g.members[id].name)}</button>`).join('')}</div>
+    const { unclaimed, linkable } = matchState(g);
+    // You joined by link (your entry is keyed by your account) and haven't said who you are yet
+    const claim = t.me === cloud.user.uid && g.createdBy !== cloud.user.uid && unclaimed.length && !matchHidden(g.id, 'self') ? `
+      <div class="claim-box">Were you already added to this group by name? Tap yours, and everything under that name becomes yours.
+        <div class="chips">${unclaimed.map(id => `<button class="chip" data-claim="${escapeHtml(id)}">${escapeHtml(g.members[id].name)}</button>`).join('')}
+          <button class="chip off" data-claim-none>None of these</button></div>
+      </div>` : '';
+    const others = linkable.filter(id => id !== t.me);
+    const matchCard = unclaimed.length && others.length && !matchHidden(g.id, others.join(',')) ? `
+      <div class="card">
+        <div class="card-head"><h2>🔗 Match people who joined</h2><button type="button" class="link-btn" data-match-hide="${escapeHtml(others.join(','))}">Hide</button></div>
+        <p class="hint" style="margin-top:0">Someone added by name joined with a different Google name? Pick who they are, and their bills and payments come together as one person.</p>
+        ${unclaimed.map(id => `
+          <div class="match-row"><span class="nm">${escapeHtml(g.members[id].name || 'Someone')}</span><span class="arrow">=</span>
+            <select data-match="${escapeHtml(id)}" aria-label="Who ${escapeHtml(g.members[id].name || 'Someone')} is">
+              <option value="">— not joined yet —</option>
+              ${others.map(o => `<option value="${escapeHtml(o)}">${escapeHtml(g.members[o].name || 'Someone')}${g.members[o].email ? ` (${escapeHtml(g.members[o].email)})` : ''}</option>`).join('')}
+            </select></div>`).join('')}
       </div>` : '';
     const activity = t.items.map(it => ({ key: (it.kind === 'pay' ? 'p:' : 'b:') + it.id, html: cloudActivityRow(it) }));
     function cloudActivityRow(it) {
@@ -5447,6 +5463,7 @@
         </div>
         ${claim}
       </div>
+      ${matchCard}
       <div class="card">
         <h2>Members</h2>
         ${t.rows.length ? sortByBalance(t.rows).map(r => {
@@ -5478,6 +5495,9 @@
     if (row) { splitNav = { group: null, friend: null, cloud: row.dataset.cloudGroup }; reportSel = null; gcState.who = 'all'; gcState.sel = null; oweSel = null; reorder = null; window.scrollTo(0, 0); renderSplitTab(); return true; }
     const claim = ev.target.closest('[data-claim]');
     if (claim) { claimCloudMember(gid, claim.dataset.claim); return true; }
+    if (ev.target.closest('[data-claim-none]')) { hideMatch(gid, 'self'); renderSplitTab(); return true; }
+    const hide = ev.target.closest('[data-match-hide]');
+    if (hide) { hideMatch(gid, hide.dataset.matchHide); renderSplitTab(); return true; }
     const member = ev.target.closest('[data-member]');
     if (member) { openCloudPayment(gid, member.dataset.member); return true; }
     const bill = ev.target.closest('[data-cloud-bill]');
@@ -5571,18 +5591,107 @@
     renderSplitTab();
   }
 
-  async function claimCloudMember(gid, pid) {
-    const g = cloud.groups.get(gid);
-    if (!g || !g.members[pid] || g.members[pid].uid) return;
-    if (!(await askConfirm('Their bills in this group become yours.', { title: `Are you ${g.members[pid].name}?`, ok: "Yes, that's me" }))) return;
-    const { doc, updateDoc, deleteField } = cloud.fb;
-    cloudWrite(updateDoc(doc(cloud.db, 'groups', gid), {
-      [`members.${pid}.uid`]: cloud.user.uid,
-      [`members.${pid}.email`]: cloud.user.email,
-      [`members.${cloud.user.uid}`]: deleteField(),
-      updatedAt: Date.now(),
-    }));
+  // ---- Matching people who joined to names already in the group ----
+  // A group can have people added by name (no account yet) and people who joined from the invite link
+  // under their Google name. Matching one to the other makes them one member: the joined account takes
+  // over the name's entry (keeping that name), and every bill and payment of the joined entry moves to it.
+
+  const MATCH_HIDDEN_KEY = 'moneyManager.matchHidden.v1'; // { gid: { what: true } } prompts dismissed here
+
+  function matchHidden(gid, what) {
+    try { return !!((JSON.parse(localStorage.getItem(MATCH_HIDDEN_KEY)) || {})[gid] || {})[what]; } catch { return false; }
   }
+
+  function hideMatch(gid, what) {
+    let all = {};
+    try { all = JSON.parse(localStorage.getItem(MATCH_HIDDEN_KEY)) || {}; } catch {}
+    all[gid] = { ...(all[gid] || {}), [what]: true };
+    localStorage.setItem(MATCH_HIDDEN_KEY, JSON.stringify(all));
+  }
+
+  // unclaimed: added by name, no account yet. linkable: joined by link, so their entry is keyed by their account.
+  function matchState(g) {
+    const ids = activeMembers(g);
+    return {
+      unclaimed: ids.filter(id => !g.members[id].uid),
+      linkable: ids.filter(id => g.members[id].uid === id),
+    };
+  }
+
+  // Make fromId (joined, has an account) and intoId (a name with no account) one person, kept as intoId
+  async function mergeCloudMember(gid, fromId, intoId) {
+    const g = cloud.groups.get(gid);
+    const from = g && g.members[fromId], into = g && g.members[intoId];
+    if (!from || !into || !from.uid || into.uid) return false;
+    const { doc, writeBatch, deleteField } = cloud.fb;
+    const now = Date.now(), by = cloud.user.uid;
+    const ops = [];
+    const swap = k => (k === fromId ? intoId : k);
+    (cloud.bills.get(gid) || new Map()).forEach((b, bid) => {
+      const shares = b.shares || {};
+      const inItems = b.items && (b.items.items || []).some(x => (x.who || []).includes(fromId));
+      if (!(fromId in shares) && b.paidBy !== fromId && !inItems) return;
+      const ch = { updatedAt: now, updatedBy: by };
+      if (fromId in shares) {
+        const ns = { ...shares };
+        ns[intoId] = round2((Number(ns[intoId]) || 0) + (Number(ns[fromId]) || 0));
+        delete ns[fromId];
+        ch.shares = ns;
+      }
+      if (b.paidBy === fromId) ch.paidBy = intoId;
+      if (inItems) ch.items = { ...b.items, items: b.items.items.map(x => ({ ...x, who: [...new Set((x.who || []).map(swap))] })) };
+      ops.push([doc(cloud.db, 'groups', gid, 'bills', bid), ch]);
+    });
+    (cloud.payments.get(gid) || new Map()).forEach((p, pid) => {
+      if (p.from !== fromId && p.to !== fromId) return;
+      const ch = { from: swap(p.from), to: swap(p.to), updatedAt: now, updatedBy: by };
+      if (ch.from === ch.to) ch.deleted = true; // a payment between the two is now to themselves
+      ops.push([doc(cloud.db, 'groups', gid, 'payments', pid), ch]);
+    });
+    // The member list last, once nothing points at the old entry any more
+    ops.push([doc(cloud.db, 'groups', gid), {
+      [`members.${intoId}.uid`]: from.uid,
+      [`members.${intoId}.email`]: from.email || '',
+      [`members.${fromId}`]: deleteField(),
+      updatedAt: now,
+    }]);
+    try {
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(cloud.db);
+        ops.slice(i, i + 400).forEach(([ref, ch]) => batch.update(ref, ch));
+        await batch.commit();
+      }
+      return true;
+    } catch (err) {
+      console.warn('Match:', err);
+      showMessage("Couldn't match them: " + ((err && err.message) || err));
+      return false;
+    }
+  }
+
+  // You joined by link and picked which name in the group is you
+  async function claimCloudMember(gid, pid) {
+    const g = cloud.groups.get(gid), me = g && myMemberId(g);
+    if (!g || !me || !g.members[pid] || g.members[pid].uid) return;
+    if (!(await askConfirm(`Bills and payments under "${g.members[pid].name}" become yours, and so does anything already under your name. You'll show as ${g.members[pid].name} to everyone.`,
+      { title: `Are you ${g.members[pid].name}?`, ok: "Yes, that's me" }))) return;
+    if (await mergeCloudMember(gid, me, pid)) toast('Done: you’re ' + g.members[pid].name);
+  }
+
+  // Anyone in the group matching a joined person to a name
+  async function matchCloudMember(gid, intoId, fromId) {
+    const g = cloud.groups.get(gid);
+    if (!g || !g.members[intoId] || !g.members[fromId]) return;
+    const a = g.members[intoId].name || 'Someone', b = g.members[fromId].name || 'Someone';
+    if (!(await askConfirm(`Their bills and payments come together under "${a}", and ${b}${g.members[fromId].email ? ` (${g.members[fromId].email})` : ''} becomes that member. Everyone in the group sees this.`,
+      { title: `${b} is ${a}?`, ok: 'Match them' }))) return renderSplitTab();
+    if (await mergeCloudMember(gid, fromId, intoId)) toast(`Matched: ${b} is ${a}`);
+  }
+
+  document.getElementById('splitContent').addEventListener('change', ev => {
+    const sel = ev.target.closest('[data-match]');
+    if (sel && sel.value && splitNav.cloud) matchCloudMember(splitNav.cloud, sel.dataset.match, sel.value);
+  });
 
   function openCloudInvite(gid) {
     const g = cloud.groups.get(gid);
