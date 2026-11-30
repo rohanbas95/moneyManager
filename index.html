@@ -3924,7 +3924,9 @@
   function computeSplit() {
     const total = evalAmount(amountInput.value);
     const out = { total, mine: 0, shares: {}, error: '' };
-    if (!split.friends.length) { out.error = split.pool.length ? 'Tap the friends this was for.' : 'Add at least one friend to split with.'; return out; }
+    // It needs someone besides you: a friend in it, or a friend who paid (then it can be just you, e.g. they paid for your meal)
+    if (!split.friends.length && !split.me) { out.error = 'Tap who this was for.'; return out; }
+    if (!split.friends.length && !split.paidBy) { out.error = split.pool.length ? 'Tap the friends this was for, or pick who paid.' : 'Add at least one friend to split with.'; return out; }
     if (!(total > 0)) { out.error = 'Enter the total bill above.'; return out; }
     if (split.mode === 'equal') {
       // Everyone in the split gets an even share; any odd paisa stays with you (or the first friend if you're out)
@@ -3980,7 +3982,7 @@
     const people = [...(split.me ? [['', 'You']] : []), ...split.friends.map(f => [f, splitName(f)])];
     const sharesEl = document.getElementById('splitShares');
     if (split.mode === 'equal') {
-      sharesEl.innerHTML = split.friends.length && r.total > 0 ? people.map(([k, label]) =>
+      sharesEl.innerHTML = people.length && !r.error && r.total > 0 ? people.map(([k, label]) =>
         `<div class="share-row"><span class="who">${escapeHtml(label)}</span><span class="amt">${formatMoney(k ? r.shares[k] : r.mine)}</span></div>`).join('') : '';
     } else if (full) {
       sharesEl.innerHTML = people.map(([k, label]) => `
@@ -3989,7 +3991,7 @@
             value="${escapeHtml(split.custom[k] || '')}" aria-label="${escapeHtml(label)}'s share"></div>`).join('');
     }
     const summary = document.getElementById('splitSummary');
-    summary.classList.toggle('error', !!r.error && split.friends.length > 0 && r.total > 0);
+    summary.classList.toggle('error', !!r.error && (split.friends.length > 0 || !!split.paidBy) && r.total > 0);
     if (r.error) summary.textContent = r.error;
     else {
       const owe = split.paidBy
@@ -8913,7 +8915,8 @@ If the photo is not a bill or receipt, set "readable" to false.`;
     const off = scan.total && Math.abs(total - scan.total) >= 1;
     document.getElementById('scanCheck').innerHTML = off
       ? `<div class="scan-warn">Items ${formatMoney(itemsTotal)} + charges ${formatMoney(charges)} = ${formatMoney(total)}, but the bill says ${formatMoney(scan.total)}. Check the amounts below.</div>` : '';
-    const noFriend = !scan.people.some(p => p.key);
+    // Fine with just you in it when a friend paid
+    const noFriend = !scan.people.some(p => p.key) && !split.paidBy;
     document.getElementById('scanUse').disabled = !(total > 0) || noFriend;
     document.getElementById('scanUse').textContent = noFriend ? 'Add someone to split with' : 'Use this split';
   }
