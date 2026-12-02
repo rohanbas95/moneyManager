@@ -6090,7 +6090,11 @@
     goal:       { title: 'Goals', one: 'goal', icon: '🎯' },
   };
   const INVEST_TYPES = ['Liquid fund', 'Flexi cap fund', 'Large cap fund', 'Mid cap fund', 'Small cap fund', 'Index fund',
-    'ELSS (tax saver)', 'Debt fund', 'Stocks', 'Fixed deposit', 'PPF', 'EPF', 'NPS', 'Gold (digital / ETF)', 'Other'];
+    'ELSS (tax saver)', 'Debt fund', 'Arbitrage fund', 'Stocks', 'Fixed deposit', 'PPF', 'EPF', 'NPS', 'Gold (digital / ETF)', 'Other'];
+  // Digital gold, gold ETFs and gold funds are investments (NAV, units, SIPs) but get their own section on the Wealth tab
+  const GOLD_FUND_TYPE = 'Gold (digital / ETF)';
+  const isGoldFund = h => h.kind === 'investment' && h.type === GOLD_FUND_TYPE;
+  const GOLD_FUND_SECTION = { title: 'Digital gold & gold ETFs', one: 'digital gold / ETF', icon: '🪙' };
   const ASSET_TYPES = ['Home', 'Land / plot', 'Vehicle', 'Other'];
   const GOLD_TYPES = ['Jewellery', 'Coins / bars', 'Other'];
   const GOLD_PURITY = ['24K', '22K', '18K', 'Other'];
@@ -6909,8 +6913,8 @@
     sel.innerHTML = entryType === 'income'
       ? '<option value="">— Not tracked —</option>' + holdingOptions('account', '🏦 Bank accounts')
       : '<option value="">— Nothing: a normal expense —</option>' + holdingOptions('account', '🐷 Savings', h => h.savings || !h.salary) +
-        holdingOptions('investment', '📈 Investments') + holdingOptions('asset', '🏠 Property & vehicles') +
-        holdingOptions('gold', '💍 Gold & jewellery') + holdingOptions('liability', '💳 Loans (EMI / prepayment)');
+        holdingOptions('investment', '📈 Investments', h => !isGoldFund(h)) + holdingOptions('investment', '🪙 Digital gold & gold ETFs', isGoldFund) +
+        holdingOptions('asset', '🏠 Property & vehicles') + holdingOptions('gold', '💍 Gold & jewellery') + holdingOptions('liability', '💳 Loans (EMI / prepayment)');
     const h = findHolding(selected);
     sel.value = h && (entryType === 'income' ? h.kind === 'account' : canGoInto(h)) ? selected : '';
     showHoldingField();
@@ -7015,9 +7019,9 @@
     return holdingNow(h).cost || 0;
   }
 
-  function investedVsWorth(kinds = ['investment', 'asset', 'gold']) {
+  function investedVsWorth(kinds = ['investment', 'asset', 'gold'], from = holdings) {
     let put = 0, worth = 0, skipped = 0;
-    holdings.filter(h => kinds.includes(h.kind)).forEach(h => {
+    from.filter(h => kinds.includes(h.kind)).forEach(h => {
       const now = holdingNow(h);
       const cost = putInto(h);
       if (!cost) { skipped++; return; }
@@ -7099,18 +7103,22 @@
     const monthStart = todayISO().slice(0, 8) + '01';
     const thisMonth = sumAmounts(expenses.filter(e => e.date >= monthStart && e.date <= todayISO() && typeOf(e) === 'expense' && investedIn(e)));
     // What you own, as one bar: part of the whole, in fixed colours
+    const goldFunds = round2(holdings.filter(isGoldFund).reduce((t, h) => t + holdingNow(h).value, 0));
+    const barParts = { ...nw.parts, investment: round2(nw.parts.investment - goldFunds), gold: round2(nw.parts.gold + goldFunds) };
     const parts = [['account', 'Bank', 'var(--p1)'], ['investment', 'Investments', 'var(--p3)'], ['asset', 'Property', 'var(--p2)'], ['gold', 'Gold', 'var(--p4)']]
-      .map(([k, label, color]) => ({ label, color, value: nw.parts[k] })).filter(x => x.value > 0);
+      .map(([k, label, color]) => ({ label, color, value: barParts[k] })).filter(x => x.value > 0);
     const bar = nw.own > 0 ? `
       <div class="alloc-bar" role="img" aria-label="What you own: ${parts.map(x => `${x.label} ${formatMoney(x.value)}`).join(', ')}">
         ${parts.map(x => `<span style="width:${x.value / nw.own * 100}%;background:${x.color}" title="${x.label}: ${formatMoney(x.value)}"></span>`).join('')}</div>
       <div class="alloc-legend">${parts.map(x => `<span><i style="background:${x.color}"></i>${x.label} <b>${x.value / nw.own < 0.005 ? '&lt;1' : (x.value / nw.own * 100).toFixed(0)}%</b> · ${formatMoney(x.value)}</span>`).join('')}</div>` : '';
-    const section = kind => {
-      const list = holdings.filter(h => h.kind === kind).sort((a, b) => (b.salary ? 1 : 0) - (a.salary ? 1 : 0) || holdingNow(b).value - holdingNow(a).value || a.name.localeCompare(b.name));
-      const k = HOLDING_KINDS[kind];
+    const section = key => {
+      const kind = key === 'goldfund' ? 'investment' : key;
+      const inSection = key === 'goldfund' ? isGoldFund : kind === 'investment' ? h => h.kind === kind && !isGoldFund(h) : h => h.kind === kind;
+      const list = holdings.filter(inSection).sort((a, b) => (b.salary ? 1 : 0) - (a.salary ? 1 : 0) || holdingNow(b).value - holdingNow(a).value || a.name.localeCompare(b.name));
+      const k = key === 'goldfund' ? GOLD_FUND_SECTION : HOLDING_KINDS[kind];
       const total = ['account', 'investment', 'asset', 'gold', 'liability'].includes(kind) && list.length
         ? `<span class="h-section-total">${formatMoney(list.reduce((t, h) => t + holdingNow(h).value, 0))}</span>` : '';
-      const pl = ['investment', 'asset', 'gold'].includes(kind) && list.length ? investedVsWorth([kind]) : null;
+      const pl = ['investment', 'asset', 'gold'].includes(kind) && list.length ? investedVsWorth([kind], list) : null;
       const plLine = pl && pl.put ? `<div class="section-pl">Put in ${formatMoney(pl.put)} · now ${formatMoney(pl.worth)} ·
         <span class="${pl.gain >= 0 ? 'pos-ink' : 'neg-ink'}">${pl.gain >= 0 ? '+' : '−'}${formatMoney(Math.abs(pl.gain))} (${pl.gain >= 0 ? '' : '−'}${Math.abs(pl.gain / pl.put * 100).toFixed(1)}%)</span></div>` : '';
       const rateLine = kind === 'gold' && list.some(h => h.goldAuto) ? goldRateLineHtml() : '';
@@ -7120,7 +7128,7 @@
           ${plLine}
           ${rateLine}
           ${list.map(holdingRowHtml).join('')}
-          <button class="link-btn" data-add-holding="${kind}" style="margin-top:4px">＋ Add ${k.one}</button>
+          <button class="link-btn" data-add-holding="${kind}"${key === 'goldfund' ? ` data-add-type="${GOLD_FUND_TYPE}"` : ''} style="margin-top:4px">＋ Add ${k.one}</button>
         </div>`;
     };
     el.innerHTML = `
@@ -7154,6 +7162,7 @@
       ${section('investment')}
       ${section('asset')}
       ${section('gold')}
+      ${section('goldfund')}
       ${section('liability')}
       ${section('insurance')}`;
   }
@@ -7167,7 +7176,7 @@
       return render();
     }
     const add = ev.target.closest('[data-add-holding]');
-    if (add) return openHoldingForm(add.dataset.addHolding);
+    if (add) return openHoldingForm(add.dataset.addHolding, null, add.dataset.addType ? { type: add.dataset.addType } : {});
     const row = ev.target.closest('[data-holding]');
     if (!row) return;
     // Property and vehicles have their own page; everything else opens its form
@@ -7183,7 +7192,7 @@
 
   let holdingEdit = null; // { kind, h (existing or null), shown: value shown for the snapshot field }
 
-  function openHoldingForm(kind, id) {
+  function openHoldingForm(kind, id, preset = {}) {
     const h = findHolding(id);
     kind = h ? h.kind : kind;
     const fields = HOLDING_FIELDS[kind];
@@ -7193,7 +7202,8 @@
     const shown = Object.fromEntries(fields.filter(f => f.value).map(f => [f.key, nowFor(f.key)]));
     holdingEdit = { kind, h, shown };
     const k = HOLDING_KINDS[kind];
-    document.getElementById('holdingTitle').textContent = (h ? 'Edit ' : 'Add ') + k.one;
+    const one = (h ? isGoldFund(h) : kind === 'investment' && preset.type === GOLD_FUND_TYPE) ? GOLD_FUND_SECTION.one : k.one;
+    document.getElementById('holdingTitle').textContent = (h ? 'Edit ' : 'Add ') + one;
     const val = f => {
       if (!h) return '';
       if (f.value) return nowFor(f.key) || '';
@@ -7230,7 +7240,7 @@
       }
       if (f.type === 'select') {
         return `<label for="${id}">${escapeHtml(f.label)}</label><select id="${id}">${f.options.map(o =>
-          `<option${(h ? h[f.key] : f.options[0]) === o ? ' selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>${hint}`;
+          `<option${(h ? h[f.key] : preset[f.key] || f.options[0]) === o ? ' selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>${hint}`;
       }
       if (f.type === 'holding') {
         const opts = holdings.filter(x => f.kinds.includes(x.kind));
@@ -7283,7 +7293,35 @@
     if (['hf_type', 'hf_rented', 'hf_navAuto', 'hf_goldAuto'].includes(ev.target.id)) showHoldingConditionals();
   });
 
-  // Fund search: type a few words, pick from the list
+  // Fund search: type a few words, pick from the list.
+  // mfapi.in's own search returns at most ~15 matches, oldest (often closed) first, so a broad word like
+  // "arbitrage" never reaches today's funds. Instead, load the full AMFI list once (~1 MB compressed) and
+  // match every word locally: live schemes (with an ISIN) first, Growth before IDCW. Falls back to the
+  // API's search if the list can't be loaded.
+  let schemeList = null; // Promise of [{ code, name, n (lowercase name), live }]
+  function loadSchemeList() {
+    if (!schemeList) {
+      schemeList = mfJson('/mf').then(all => {
+        const seen = new Set();
+        return all.filter(x => x && x.schemeName && !seen.has(x.schemeCode) && seen.add(x.schemeCode))
+          .map(x => ({ code: String(x.schemeCode), name: x.schemeName.trim(), n: x.schemeName.toLowerCase(), live: !!(x.isinGrowth || x.isinDivReinvestment) }));
+      });
+      schemeList.catch(() => { schemeList = null; }); // try again next time
+    }
+    return schemeList;
+  }
+  async function searchSchemes(q) {
+    const words = q.toLowerCase().split(/[\s,-]+/).filter(Boolean);
+    try {
+      const all = await loadSchemeList();
+      const score = x => (x.live ? 4 : 0) + (/growth/.test(x.n) ? 2 : 0) + (/direct/.test(x.n) ? 1 : 0);
+      return all.filter(x => words.every(w => x.n.includes(w)))
+        .sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
+    } catch {
+      const list = await mfJson('/mf/search?q=' + encodeURIComponent(q));
+      return list.map(x => ({ code: String(x.schemeCode), name: x.schemeName }));
+    }
+  }
   let schemeSearchTimer = null, schemeSearchSeq = 0;
   document.getElementById('holdingFields').addEventListener('input', ev => {
     if (ev.target.id !== 'hf_scheme_q') return;
@@ -7294,15 +7332,16 @@
       const seq = ++schemeSearchSeq;
       box.innerHTML = '<button type="button" disabled>Searching…</button>';
       try {
-        const list = await mfJson('/mf/search?q=' + encodeURIComponent(q));
+        const list = await searchSchemes(q);
         if (seq !== schemeSearchSeq) return;
-        box.innerHTML = list.length ? list.slice(0, 25).map(x => `<button type="button" data-scheme="${escapeHtml(JSON.stringify({ code: String(x.schemeCode), name: x.schemeName }))}">${escapeHtml(x.schemeName)}<small data-navdate="${x.schemeCode}"></small></button>`).join('')
+        box.innerHTML = list.length ? list.slice(0, 25).map(x => `<button type="button" data-scheme="${escapeHtml(JSON.stringify({ code: x.code, name: x.name }))}">${escapeHtml(x.name)}<small data-navdate="${x.code}"></small></button>`).join('')
+          + (list.length > 25 ? `<button type="button" disabled>${list.length - 25} more: add a word, e.g. the fund house or “direct growth”</button>` : '')
           : '<button type="button" disabled>No funds found. Try fewer words.</button>';
         // Latest NAV date for the first few, so closed / merged listings stand out
         list.slice(0, 10).forEach(async x => {
           try {
-            const j = await mfJson(`/mf/${x.schemeCode}/latest`);
-            const d = j.data && j.data[0], el = box.querySelector(`[data-navdate="${x.schemeCode}"]`);
+            const j = await mfJson(`/mf/${x.code}/latest`);
+            const d = j.data && j.data[0], el = box.querySelector(`[data-navdate="${x.code}"]`);
             if (!d || !el || seq !== schemeSearchSeq) return;
             const date = mfDate(d.date);
             el.textContent = navIsOld(date) ? `No NAV since ${fmtDate(date)}: probably closed` : `NAV ₹${Number(d.nav)} on ${fmtDate(date)}`;
@@ -7313,6 +7352,9 @@
         if (seq === schemeSearchSeq) box.innerHTML = '<button type="button" disabled>Couldn’t search. Are you online?</button>';
       }
     }, 350);
+  });
+  document.getElementById('holdingFields').addEventListener('focusin', ev => {
+    if (ev.target.id === 'hf_scheme_q') loadSchemeList().catch(() => {});
   });
   document.getElementById('holdingFields').addEventListener('click', async ev => {
     const pick = ev.target.closest('[data-scheme]');
